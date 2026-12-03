@@ -1,0 +1,349 @@
+"""Config-driven serial pipeline; each stage launches its backend and sends requests."""
+
+import argparse
+import logging
+import os
+import re
+from contextlib import ExitStack
+from pathlib import Path
+from typing import cast
+
+import yaml
+
+from data_process.data_reader import (
+    Operator,
+    iter_audio,
+    iter_tars,
+    transform_tar,
+)
+from data_process.dispatch import (
+    ALIGN_ENDPOINT,
+    annotator,
+    endpoint_of,
+    preprocess_command,
+    preprocess_operator,
+)
+from data_process.state import (
+    annotation_path,
+    append_record,
+    iter_records,
+    load_rows,
+    pipeline_lock,
+    truncate_torn_tail,
+)
+from engine.backends import Config, Service, launch
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "run.yaml"
+DEFAULT_STAGE_WORKERS = 4
+RAW_DIR_NAME = "raw"
+LOG_DIR_NAME = "_shore_logs"
+ENV_PATTERN = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}")
+REQUIRED_KEYS = (
+    "data_root",
+    "audio_extensions",
+    "services",
+    "models",
+    "stages",
+)
+
+
+def expand_env(value: object) -> object:
+    if isinstance(value, str):
+        return ENV_PATTERN.sub(lambda m: os.environ.get(m[1], m[2] or ""), value)
+    if isinstance(value, dict):
+        return {k: expand_env(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand_env(v) for v in value]
+    return value
+
+
+def is_rewrite(model: Config) -> bool:
+    """A rewrite model runs an operator chain; an annotate model names a served model.
+
+    The two shapes are exclusive, so the presence of `operators` fully decides the kind.
+    """
+    has_operators = "operators" in model
+    has_model = "model" in model
+    if has_operators == has_model:
+        raise ValueError(f"Model must have exactly one of operators/model: {model}")
+    return has_operators
+
+
+def stage_dirs(cfg: Config) -> dict[str, tuple[Path, Path]]:
+    """Map each stage name to its `(input_dir, output_dir)` under `data_root`."""
+    root = Path(cast(str, cfg["data_root"]))
+    models = cast(dict[str, Config], cfg["models"])
+    current = root / RAW_DIR_NAME
+    dirs: dict[str, tuple[Path, Path]] = {}
+    for stage in cast(list[Config], cfg["stages"]):
+        name = cast(str, stage["name"])
+        if is_rewrite(models[cast(str, stage["model"])]):
+            output = root / name
+            dirs[name] = (current, output)
+            current = output
+        else:
+            dirs[name] = (current, current)
+    return dirs
+
+
+def load_config(path: Path) -> Config:
+    with path.open(encoding="utf-8") as handle:
+        cfg = cast(Config, expand_env(yaml.safe_load(handle)))
+    for key in REQUIRED_KEYS:
+        if key not in cfg:
+            raise ValueError(f"Missing config key: {key}")
+    models = cast(dict[str, Config], cfg["models"])
+    services = cast(dict[str, Config], cfg["services"])
+    for model in models.values():
+        is_rewrite(model)  # Validate every model is well-formed.
+    earlier: list[str] = []
+    for stage in cast(list[Config], cfg["stages"]):
+        if stage["model"] not in models:
+            raise ValueError(f"Stage {stage['name']} uses unknown model {stage['model']}")
+        if stage["service"] not in services:
+            raise ValueError(f"Unknown service: {stage['service']}")
+        model = models[cast(str, stage["model"])]
+        if is_rewrite(model) and stage["name"] == RAW_DIR_NAME:
+            raise ValueError(f"Rewrite stage cannot be named {RAW_DIR_NAME!r}")
+        needs_input = not is_rewrite(model) and endpoint_of(model) == ALIGN_ENDPOINT
+        if needs_input != ("input" in stage):
+            raise ValueError(f"Stage {stage['name']}: only align stages take an input")
+        if "input" in stage and stage["input"] not in earlier:
+            raise ValueError(
+                f"Stage {stage['name']}: input {stage['input']} is not an earlier stage"
+            )
+        earlier.append(cast(str, stage["name"]))
+    return cfg
+
+
+def show_status(cfg: Config) -> None:
+    dirs = stage_dirs(cfg)
+    for name, (src_dir, dst_dir) in dirs.items():
+        if src_dir != dst_dir:
+            done = len(iter_tars(dst_dir))
+            pending = len(iter_tars(src_dir))
+            logger.info(
+                "Stage %s done: %d tars (pending in %s: %d)",
+                name,
+                done,
+                src_dir.name,
+                pending,
+            )
+    final_dir = (
+        list(dirs.values())[-1][1]
+        if dirs
+        else Path(cast(str, cfg["data_root"])) / RAW_DIR_NAME
+    )
+    annotated_tars = 0
+    annotations = 0
+    last: tuple[str, str] | None = None
+    for tar_path in iter_tars(final_dir):
+        names = 0
+        for record in iter_records(annotation_path(tar_path)):
+            last = (tar_path.name, cast(str, record["name"]))
+            annotations += 1
+            names += 1
+        if names:
+            annotated_tars += 1
+    logger.info("Annotated tars: %d", annotated_tars)
+    logger.info("Last annotation: %s", last)
+    logger.info("Annotations: %d", annotations)
+
+
+def service_config(service: Config, model: Config) -> Config:
+    """Service settings with the backend command for the selected model."""
+    config = dict(service)
+    if is_rewrite(model):
+        config["command"] = preprocess_command(model, cast(str, config["base_url"]))
+    elif "command" in model:
+        config["command"] = model["command"]
+    return config
+
+
+def route(model: Config) -> str:
+    """Models interchange within a route: `rewrite`, or the annotate endpoint served."""
+    return "rewrite" if is_rewrite(model) else endpoint_of(model)
+
+
+def run_pipeline(
+    cfg: Config,
+    only: str | None,
+    limit: int,
+    dry_run: bool,
+    overrides: list[str] | None = None,
+) -> None:
+    """Run stages in order; `overrides` swaps models into stages on the same route."""
+    root = Path(cast(str, cfg["data_root"]))
+    extensions = set(cast(list[str], cfg["audio_extensions"]))
+    services = cast(dict[str, Config], cfg["services"])
+    models = cast(dict[str, Config], cfg["models"])
+    workers = int(cast(str | int, cfg.get("stage_workers", DEFAULT_STAGE_WORKERS)))
+    if workers < 1:
+        raise ValueError(f"stage_workers must be >= 1, got {workers}")
+    dirs = stage_dirs(cfg)
+    stages = [
+        dict(stage)
+        for stage in cast(list[Config], cfg["stages"])
+        if not only or stage["name"] == only
+    ]
+
+    for override in overrides or []:
+        if override not in models:
+            raise ValueError(
+                f"Unknown model: {override}; available: {', '.join(sorted(models))}"
+            )
+        wanted = route(models[override])
+        matched = [
+            stage for stage in stages if route(models[cast(str, stage["model"])]) == wanted
+        ]
+        if not matched:
+            raise ValueError(f"No selected {wanted} stage for model {override}")
+        for stage in matched:
+            stage["model"] = override
+
+    if dry_run:
+        for stage in stages:
+            src_dir, dst_dir = dirs[cast(str, stage["name"])]
+            logger.info(
+                "Stage %s service=%s model=%s (%s -> %s, %d tars)",
+                stage["name"],
+                stage["service"],
+                stage["model"],
+                src_dir,
+                dst_dir,
+                len(iter_tars(src_dir)),
+            )
+        for wanted in sorted({route(entry) for entry in models.values()}):
+            keys = sorted(key for key, entry in models.items() if route(entry) == wanted)
+            logger.info("Models for %s: %s", wanted, ", ".join(keys))
+        logger.info("Dry run: %d stage workers", workers)
+        return
+
+    with pipeline_lock(root):
+        # A hard kill can leave a transient tar target behind; no staging data is kept.
+        for stale in root.rglob(".*.rewrite"):
+            stale.unlink(missing_ok=True)
+        for stage in stages:
+            annotated = 0
+            name = cast(str, stage["name"])
+            model = models[cast(str, stage["model"])]
+            config = service_config(services[cast(str, stage["service"])], model)
+            log_path = root / LOG_DIR_NAME / f"{name}.log"
+            src_dir, dst_dir = dirs[name]
+            tars = iter_tars(src_dir)
+            logger.info("Stage %s processing %d tars in %s", name, len(tars), src_dir)
+            # The backend starts on first pending work and stops when the stage ends.
+            with ExitStack() as stack:
+                service: Service | None = None
+
+                if is_rewrite(model):
+                    operator: Operator | None = None
+                    for src_tar in tars:
+                        dst_tar = dst_dir / src_tar.relative_to(src_dir)
+                        if dst_tar.exists():
+                            src_tar.unlink()
+                            logger.info(
+                                "Stage %s already done for %s; removed %s",
+                                name,
+                                dst_tar.name,
+                                src_tar,
+                            )
+                            continue
+                        if operator is None:
+                            service = stack.enter_context(
+                                launch(cast(str, stage["service"]), config, log_path)
+                            )
+                            operator = preprocess_operator(
+                                service.client, service.base_url, service.retry
+                            )
+                        members = transform_tar(
+                            src_tar, dst_tar, operator, extensions, workers=workers
+                        )
+                        logger.info(
+                            "Stage %s wrote %s with %d audio members",
+                            name,
+                            dst_tar.name,
+                            members,
+                        )
+                    continue
+
+                for tar_path in tars:
+                    if limit and annotated >= limit:
+                        break
+                    # Each tar's annotations live in a sibling jsonl of the same stem;
+                    # every annotate stage writes its response under its own name.
+                    jsonl = annotation_path(tar_path)
+                    truncate_torn_tail(jsonl)
+                    rows = load_rows(jsonl)
+                    input_stage = cast(str | None, stage.get("input"))
+                    waiting = 0
+                    with jsonl.open("a", encoding="utf-8") as handle:
+                        for record in iter_audio(tar_path, extensions):
+                            row = rows.setdefault(record.audio_id, {})
+                            if name in row:
+                                continue
+                            if input_stage and input_stage not in row:
+                                waiting += 1
+                                continue
+                            if limit and annotated >= limit:
+                                break
+                            if service is None:
+                                service = stack.enter_context(
+                                    launch(
+                                        cast(str, stage["service"]), config, log_path
+                                    )
+                                )
+                                annotate = annotator(
+                                    service.client,
+                                    service.base_url,
+                                    model,
+                                    service.retry,
+                                )
+                            upstream = row[input_stage] if input_stage else None
+                            row[name] = annotate(record, upstream)
+                            append_record(handle, {"name": record.audio_id, name: row[name]})
+                            annotated += 1
+                    if waiting:
+                        logger.warning(
+                            "Stage %s: %d members of %s have no %s result yet",
+                            name,
+                            waiting,
+                            tar_path.name,
+                            input_stage,
+                        )
+                    logger.info("Stage %s annotated %s", name, tar_path.name)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run the serial tar-based annotation pipeline."
+    )
+    parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--stage", help="Run a single stage by name")
+    parser.add_argument(
+        "--model",
+        action="append",
+        help="Use this models key for the stage of its task; repeatable",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=0, help="Max annotations, 0 means all"
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--status", action="store_true", help="Show progress and exit")
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
+    # httpx logs every request at INFO, which floods per-member stage logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    cfg = load_config(args.config)
+    if args.status:
+        show_status(cfg)
+        return
+    run_pipeline(cfg, args.stage, args.limit, args.dry_run, args.model)
+
+
+if __name__ == "__main__":
+    main()

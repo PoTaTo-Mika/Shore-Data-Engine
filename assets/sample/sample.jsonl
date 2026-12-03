@@ -1,0 +1,1 @@
+{"version": "1.0", "name": "test.wav", "duration_ms": 1810, "language": "zh", "text": "你们有人想做我的颜料吗？", "speaker": "sample#spk_0", "words": null, "align": null, "meta": {"source": "hanabi_assets", "asr_model": "paraformer", "multi_spk": false, "sing": false}}

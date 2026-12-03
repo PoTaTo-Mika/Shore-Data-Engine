@@ -1,0 +1,12 @@
+[submodule "third-party/sglang-omni"]
+	path = third-party/sglang-omni
+	url = https://github.com/sgl-project/sglang-omni.git
+	branch = main
+[submodule "third-party/demucs"]
+	path = third-party/demucs
+	url = https://github.com/facebookresearch/demucs.git
+	branch = main
+[submodule "third-party/qwen3-asr"]
+	path = third-party/qwen3-asr
+	url = https://github.com/QwenLM/Qwen3-ASR.git
+	branch = main
