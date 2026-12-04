@@ -14,6 +14,7 @@ import httpx
 
 from data_process.data_reader import AudioRecord, Operator
 from data_process.protocol import post
+from data_process.rich_asr.qwen3_omni import RICH_ASR_ENDPOINT, qwen3_annotator
 
 BACKEND_MODULE = "data_process.backend"
 OPERATOR_ENDPOINT = "/v1/audio/process"
@@ -173,4 +174,8 @@ def annotator(
 ) -> Annotator:
     if endpoint_of(model) == ALIGN_ENDPOINT:
         return align_annotator(client, base_url, model, retry)
+    if endpoint_of(model) == RICH_ASR_ENDPOINT:
+        if model.get("adapter") != "qwen3_omni":
+            raise ValueError(f"Unsupported rich ASR adapter: {model.get('adapter')}")
+        return qwen3_annotator(client, base_url, model, retry)
     return asr_annotator(client, base_url, model, retry)

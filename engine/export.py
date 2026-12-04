@@ -11,7 +11,13 @@ from typing import cast
 
 from data_process.codec import audio_duration_ms
 from data_process.data_reader import AudioRecord, iter_audio, iter_tars
-from data_process.dispatch import ALIGN_ENDPOINT, endpoint_of
+from data_process.dispatch import (
+    ALIGN_ENDPOINT,
+    ASR_ENDPOINT,
+    RICH_ASR_ENDPOINT,
+    endpoint_of,
+)
+from data_process.rich_asr.insert import TAG
 from data_process.state import annotation_path, load_rows
 from engine.backends import Config
 from engine.run import DEFAULT_CONFIG, RAW_DIR_NAME, is_rewrite, load_config, stage_dirs
@@ -106,6 +112,7 @@ def export_record(
     *,
     asr_stage: str,
     align_stage: str | None = None,
+    rich_asr_stage: str | None = None,
     asr_model: str | None = None,
     align_model: str | None = None,
     default_language: str | None = None,
@@ -150,6 +157,16 @@ def export_record(
         if key in row and row[key] is not None:
             meta[key] = row[key]
 
+    if rich_asr_stage:
+        rich = row.get(rich_asr_stage)
+        meta.pop("rich_text", None)
+        if isinstance(rich, dict) and rich.get("preserved") is True:
+            value = rich.get("rich_text")
+            if isinstance(value, str):
+                value = unicodedata.normalize("NFC", value.strip())
+                if TAG.sub("", value) == text:
+                    meta["rich_text"] = value
+
     return {
         "version": SCHEMA_VERSION,
         "name": record.audio_id,
@@ -170,6 +187,7 @@ def export_shard(
     extensions: set[str],
     asr_stage: str,
     align_stage: str | None = None,
+    rich_asr_stage: str | None = None,
     asr_model: str | None = None,
     align_model: str | None = None,
     default_language: str | None = None,
@@ -199,13 +217,16 @@ def export_shard(
                         row,
                         asr_stage=asr_stage,
                         align_stage=align_stage,
+                        rich_asr_stage=rich_asr_stage,
                         asr_model=asr_model,
                         align_model=align_model,
                         default_language=default_language,
                         source=source,
                     )
                 except (KeyError, TypeError, ValueError) as exc:
-                    logger.warning("Skipping invalid member %s: %s", record.audio_id, exc)
+                    logger.warning(
+                        "Skipping invalid member %s: %s", record.audio_id, exc
+                    )
                     stats.skipped_invalid += 1
                     continue
                 if exported is None:
@@ -220,7 +241,9 @@ def export_shard(
     target_tar = output_jsonl.with_suffix(".tar")
     if link_tar and target_tar.resolve() != tar_path.resolve():
         target_tar.unlink(missing_ok=True)
-        target_tar.symlink_to(os.path.relpath(tar_path.resolve(), target_tar.parent.resolve()))
+        target_tar.symlink_to(
+            os.path.relpath(tar_path.resolve(), target_tar.parent.resolve())
+        )
 
     stats.shards = 1
     logger.info(
@@ -235,9 +258,12 @@ def export_shard(
 
 
 def resolve_stages(
-    cfg: Config, asr_stage: str | None, align_stage: str | None
-) -> tuple[str, str | None, str | None, str | None, str | None]:
-    """Infer ASR/align stage names, model ids and default language from `run.yaml`."""
+    cfg: Config,
+    asr_stage: str | None,
+    align_stage: str | None,
+    rich_asr_stage: str | None = None,
+) -> tuple[str, str | None, str | None, str | None, str | None, str | None]:
+    """Infer stage names, model IDs and default language from the configured routes."""
     models = cast(dict[str, Config], cfg["models"])
     stages = cast(list[Config], cfg["stages"])
     asr_entry: Config | None = None
@@ -246,15 +272,23 @@ def resolve_stages(
         model = models[cast(str, stage["model"])]
         if is_rewrite(model):
             continue
-        is_align = endpoint_of(model) == ALIGN_ENDPOINT
-        if is_align and (align_stage is None or stage["name"] == align_stage):
+        endpoint = endpoint_of(model)
+        if endpoint == ALIGN_ENDPOINT and (
+            align_stage is None or stage["name"] == align_stage
+        ):
             align_entry = stage
-        elif not is_align and (asr_stage is None or stage["name"] == asr_stage):
+        elif endpoint == ASR_ENDPOINT and (
+            asr_stage is None or stage["name"] == asr_stage
+        ):
             asr_entry = stage
+        elif endpoint == RICH_ASR_ENDPOINT and rich_asr_stage is None:
+            rich_asr_stage = cast(str, stage["name"])
 
     if asr_stage is None:
         if asr_entry is None:
-            raise ValueError("No ASR stage found in config; pass --asr-stage explicitly")
+            raise ValueError(
+                "No ASR stage found in config; pass --asr-stage explicitly"
+            )
         asr_stage = cast(str, asr_entry["name"])
     if align_stage is None and align_entry is not None:
         align_stage = cast(str, align_entry["name"])
@@ -262,7 +296,9 @@ def resolve_stages(
     asr_model_cfg = models[cast(str, asr_entry["model"])] if asr_entry else None
     align_model_cfg = models[cast(str, align_entry["model"])] if align_entry else None
     asr_model = cast(str | None, asr_model_cfg["model"]) if asr_model_cfg else None
-    align_model = cast(str | None, align_model_cfg["model"]) if align_model_cfg else None
+    align_model = (
+        cast(str | None, align_model_cfg["model"]) if align_model_cfg else None
+    )
 
     default_language: str | None = None
     for entry in (asr_model_cfg, align_model_cfg):
@@ -271,7 +307,14 @@ def resolve_stages(
             if isinstance(lang, str):
                 default_language = normalize_language(lang)
                 break
-    return asr_stage, align_stage, asr_model, align_model, default_language
+    return (
+        asr_stage,
+        align_stage,
+        rich_asr_stage,
+        asr_model,
+        align_model,
+        default_language,
+    )
 
 
 def export_dataset(
@@ -280,6 +323,7 @@ def export_dataset(
     *,
     asr_stage: str | None = None,
     align_stage: str | None = None,
+    rich_asr_stage: str | None = None,
     language: str | None = None,
     source: str | None = None,
     link_tar: bool = True,
@@ -292,8 +336,8 @@ def export_dataset(
         else Path(cast(str, cfg["data_root"])) / RAW_DIR_NAME
     ).resolve()
     extensions = set(cast(list[str], cfg["audio_extensions"]))
-    asr_stage, align_stage, asr_model, align_model, inferred_lang = resolve_stages(
-        cfg, asr_stage, align_stage
+    asr_stage, align_stage, rich_asr_stage, asr_model, align_model, inferred_lang = (
+        resolve_stages(cfg, asr_stage, align_stage, rich_asr_stage)
     )
     default_language = normalize_language(language) or inferred_lang
 
@@ -307,6 +351,7 @@ def export_dataset(
             extensions=extensions,
             asr_stage=asr_stage,
             align_stage=align_stage,
+            rich_asr_stage=rich_asr_stage,
             asr_model=asr_model,
             align_model=align_model,
             default_language=default_language,
@@ -329,6 +374,7 @@ def main() -> None:
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--asr-stage", default=None)
     parser.add_argument("--align-stage", default=None)
+    parser.add_argument("--rich-asr-stage", default=None)
     parser.add_argument("--language", default=None)
     parser.add_argument("--source", default=None)
     parser.add_argument("--no-link-tar", action="store_true")
@@ -343,6 +389,7 @@ def main() -> None:
         args.output,
         asr_stage=args.asr_stage,
         align_stage=args.align_stage,
+        rich_asr_stage=args.rich_asr_stage,
         language=args.language,
         source=args.source,
         link_tar=not args.no_link_tar,

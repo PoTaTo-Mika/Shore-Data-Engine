@@ -1,7 +1,7 @@
 data_root: data
 audio_extensions: [.opus, .wav, .mp3, .flac, .m4a, .ogg, .aac]
 
-# Concurrent requests per tar sent to the preprocess backend.
+# Maximum concurrent member requests per tar (rewrite and annotate stages).
 stage_workers: ${SHORE_STAGE_WORKERS:-4}
 
 # Every stage runs against a backend service, started for the stage and stopped after it.
@@ -24,6 +24,13 @@ services:
       max_attempts: 5
       backoff_s: 1.0
       status_codes: [429, 500, 502, 503, 504]
+  rich_asr:
+    base_url: ${RICH_ASR_BASE_URL:-http://127.0.0.1:8003}
+    api_key_env: RICH_ASR_API_KEY
+    health_path: /health
+    startup_timeout_s: 900
+    timeout_s: 180
+    retry: {max_attempts: 5, backoff_s: 1.0, status_codes: [429, 500, 502, 503, 504]}
   aligner:
     base_url: ${ALIGNER_BASE_URL:-http://127.0.0.1:8002}
     health_path: /health
@@ -95,6 +102,16 @@ models:
     params: {response_format: json}
     command: [sgl-omni, serve, --model-path, checkpoints/MOSS-Transcribe-Diarize, --model-name, OpenMOSS-Team/MOSS-Transcribe-Diarize, --asr.engine.max_running_requests, "4", --asr.engine.cuda_graph_max_bs, "4", --mem-fraction-static, "0.80", --port, "8000"]
 
+  qwen3_omni_rich:
+    model: Qwen/Qwen3-Omni-30B-A3B-Instruct
+    endpoint: /v1/chat/completions
+    adapter: qwen3_omni
+    params:
+      temperature: 0.2
+      max_tokens: 512
+      max_drift: 0.08
+    command: [sgl-omni, serve, --model-path, "${RICH_ASR_MODEL_PATH:-checkpoints/Qwen3-Omni-30B-A3B-Instruct}", --model-name, Qwen/Qwen3-Omni-30B-A3B-Instruct, --text-only, --host, 127.0.0.1, --port, "8003"]
+
   # Forced alignment against another stage's transcript (stage `input`). torch only,
   # served by data_process.align.server; `language` uses the aligner's names, not ISO codes.
   qwen3_align:
@@ -104,9 +121,9 @@ models:
     command: [python, -m, data_process.align.server, --model-path, Qwen/Qwen3-ForcedAligner-0.6B, --port, "8002"]
 
 # stage1 streams raw tars from <data_root>/raw into <data_root>/stage1 (deleting each
-# source tar once published), then stage2 ASR and stage3 word alignment annotate each
-# tar in <data_root>/stage1 with its sibling jsonl.
+# source tar once published). Align and rich ASR independently consume stage2 text.
 stages:
   - {name: stage1, service: preprocess, model: demucs_rms}
   - {name: stage2, service: omni, model: qwen3_asr}
   - {name: stage3, service: aligner, model: qwen3_align, input: stage2}
+  - {name: stage4, service: rich_asr, model: qwen3_omni_rich, input: stage2}

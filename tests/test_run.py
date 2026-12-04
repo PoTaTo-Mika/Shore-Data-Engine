@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier
 from typing import cast
 from unittest.mock import patch
 
@@ -194,11 +195,11 @@ class ConfigTests(unittest.TestCase):
     def test_repository_config_binds_every_stage_to_a_service(self) -> None:
         cfg = load_config(REPO_CONFIG)
         stages = cast(list[Config], cfg["stages"])
-        self.assertEqual([s["name"] for s in stages], ["stage1", "stage2", "stage3"])
+        self.assertEqual([s["name"] for s in stages], ["stage1", "stage2", "stage3", "stage4"])
         self.assertEqual(
-            [s["service"] for s in stages], ["preprocess", "omni", "aligner"]
+            [s["service"] for s in stages], ["preprocess", "omni", "aligner", "rich_asr"]
         )
-        self.assertEqual(stages[2]["input"], "stage2")
+        self.assertEqual([s["input"] for s in stages[2:]], ["stage2", "stage2"])
 
     def test_repository_config_chains_clean_then_slice(self) -> None:
         models = cast(dict[str, Config], load_config(REPO_CONFIG)["models"])
@@ -655,6 +656,28 @@ class PipelineTests(unittest.TestCase):
             rows = load_rows(root / "stage1" / "en_000.jsonl")
             self.assertEqual(set(rows["a.opus"]), {"stage2", "stage3"})
             self.assertNotIn("b.opus", rows)
+
+    def test_concurrent_annotations_are_written_in_tar_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard = root / "stage1" / "batch.tar"
+            make_audio_tar(shard, ("a.opus", "b.opus", "c.opus"))
+            cfg = pipeline_config(root)
+            cfg["stage_workers"] = 2
+            barrier = Barrier(2, timeout=5)
+
+            def handler(name: str, request: httpx.Request) -> httpx.Response:
+                barrier.wait()
+                return httpx.Response(200, json={"text": "ok"})
+
+            self.run_with_backends(cfg, handler, only="stage2", limit=2)
+            self.assertEqual(
+                list(load_rows(annotation_path(shard))), ["a.opus", "b.opus"]
+            )
+            self.run_with_backends(cfg, echo([]), only="stage2")
+            self.assertEqual(
+                list(load_rows(annotation_path(shard))), ["a.opus", "b.opus", "c.opus"]
+            )
 
     def test_limit_applies_to_each_annotate_stage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

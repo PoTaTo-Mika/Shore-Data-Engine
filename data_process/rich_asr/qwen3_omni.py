@@ -1,0 +1,115 @@
+"""Qwen3-Omni Thinker chat client for insert-only speech annotation."""
+
+import base64
+from collections.abc import Callable
+from io import BytesIO
+from pathlib import Path
+from typing import cast
+
+import httpx
+
+from data_process.data_reader import AudioRecord
+from data_process.protocol import post
+from data_process.rich_asr.insert import anchor_tags
+
+RICH_ASR_ENDPOINT = "/v1/chat/completions"
+
+
+def wav_base64(record: AudioRecord) -> str:
+    data = record.data
+    if record.extension != ".wav":
+        # Keep the base engine usable without the optional audio extras.
+        import soundfile as sf
+
+        from data_process.codec import decode_audio
+
+        buffer = BytesIO()
+        sf.write(
+            buffer,
+            decode_audio(record, 16000, 1),
+            16000,
+            format="WAV",
+            subtype="PCM_16",
+        )
+        data = buffer.getvalue()
+    return base64.b64encode(data).decode("ascii")
+
+
+def qwen3_annotator(
+    client: httpx.Client,
+    base_url: str,
+    model: dict[str, object],
+    retry: dict[str, object],
+) -> Callable[[AudioRecord, object], object]:
+    params = cast(dict[str, object], model["params"])
+    if params.get("constrained"):
+        raise ValueError("sglang-omni chat does not expose regex-constrained decoding")
+    max_drift = float(cast(float, params["max_drift"]))
+    if not 0 <= max_drift < 1:
+        raise ValueError("max_drift must be in [0, 1)")
+
+    prompt = (
+        str(params["prompt"])
+        if "prompt" in params
+        else Path(__file__).with_name("prompt.txt").read_text(encoding="utf-8").strip()
+    )
+
+    def annotate(record: AudioRecord, upstream: object) -> object:
+        text = (
+            cast(str, cast(dict[str, object], upstream)["text"]).strip()
+            if upstream is not None
+            else None
+        )
+        if text == "":
+            return {
+                "rich_text": "",
+                "preserved": False,
+                "drift": None,
+                "mode": "anchored",
+            }
+        instruction = prompt
+        if text is not None:
+            instruction += "\n\n原始转写：\n" + text
+        else:
+            instruction += "\n请自行转写音频并插入标注。"
+        request = client.build_request(
+            "POST",
+            base_url + RICH_ASR_ENDPOINT,
+            json={
+                "model": model["model"],
+                "modalities": ["text"],
+                "temperature": params["temperature"],
+                "max_tokens": params["max_tokens"],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "format": "wav",
+                                    "data": wav_base64(record),
+                                },
+                            },
+                            {"type": "text", "text": instruction},
+                        ],
+                    }
+                ],
+            },
+        )
+        choice = post(client, request, retry).json()["choices"][0]
+        output = choice["message"].get("content")
+        if (
+            not isinstance(output, str)
+            or text is None
+            or choice.get("finish_reason") != "stop"
+        ):
+            return {
+                "rich_text": output,
+                "preserved": False,
+                "drift": None,
+                "mode": "audio_only" if text is None else "anchored",
+            }
+        return {**anchor_tags(output.strip(), text, max_drift), "mode": "anchored"}
+
+    return annotate

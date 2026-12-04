@@ -4,9 +4,11 @@ import argparse
 import logging
 import os
 import re
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 
 import yaml
 
@@ -18,6 +20,7 @@ from data_process.data_reader import (
 )
 from data_process.dispatch import (
     ALIGN_ENDPOINT,
+    RICH_ASR_ENDPOINT,
     annotator,
     endpoint_of,
     preprocess_command,
@@ -107,9 +110,11 @@ def load_config(path: Path) -> Config:
         model = models[cast(str, stage["model"])]
         if is_rewrite(model) and stage["name"] == RAW_DIR_NAME:
             raise ValueError(f"Rewrite stage cannot be named {RAW_DIR_NAME!r}")
-        needs_input = not is_rewrite(model) and endpoint_of(model) == ALIGN_ENDPOINT
-        if needs_input != ("input" in stage):
-            raise ValueError(f"Stage {stage['name']}: only align stages take an input")
+        endpoint = route(model)
+        if endpoint == ALIGN_ENDPOINT and "input" not in stage:
+            raise ValueError(f"Stage {stage['name']}: align requires an input stage")
+        if "input" in stage and endpoint not in (ALIGN_ENDPOINT, RICH_ASR_ENDPOINT):
+            raise ValueError(f"Stage {stage['name']}: {endpoint} does not take an input")
         if "input" in stage and stage["input"] not in earlier:
             raise ValueError(
                 f"Stage {stage['name']}: input {stage['input']} is not an earlier stage"
@@ -167,6 +172,11 @@ def route(model: Config) -> str:
     return "rewrite" if is_rewrite(model) else endpoint_of(model)
 
 
+def append_result(handle: TextIO, stage: str, job: tuple[str, Future[object]]) -> None:
+    audio_id, result = job
+    append_record(handle, {"name": audio_id, stage: result.result()})
+
+
 def run_pipeline(
     cfg: Config,
     only: str | None,
@@ -196,7 +206,9 @@ def run_pipeline(
             )
         wanted = route(models[override])
         matched = [
-            stage for stage in stages if route(models[cast(str, stage["model"])]) == wanted
+            stage
+            for stage in stages
+            if route(models[cast(str, stage["model"])]) == wanted
         ]
         if not matched:
             raise ValueError(f"No selected {wanted} stage for model {override}")
@@ -216,7 +228,9 @@ def run_pipeline(
                 len(iter_tars(src_dir)),
             )
         for wanted in sorted({route(entry) for entry in models.values()}):
-            keys = sorted(key for key, entry in models.items() if route(entry) == wanted)
+            keys = sorted(
+                key for key, entry in models.items() if route(entry) == wanted
+            )
             logger.info("Models for %s: %s", wanted, ", ".join(keys))
         logger.info("Dry run: %d stage workers", workers)
         return
@@ -279,7 +293,11 @@ def run_pipeline(
                     rows = load_rows(jsonl)
                     input_stage = cast(str | None, stage.get("input"))
                     waiting = 0
-                    with jsonl.open("a", encoding="utf-8") as handle:
+                    jobs: deque[tuple[str, Future[object]]] = deque()
+                    with (
+                        jsonl.open("a", encoding="utf-8") as handle,
+                        ThreadPoolExecutor(workers) as pool,
+                    ):
                         for record in iter_audio(tar_path, extensions):
                             row = rows.setdefault(record.audio_id, {})
                             if name in row:
@@ -302,9 +320,19 @@ def run_pipeline(
                                     service.retry,
                                 )
                             upstream = row[input_stage] if input_stage else None
-                            row[name] = annotate(record, upstream)
-                            append_record(handle, {"name": record.audio_id, name: row[name]})
+                            jobs.append(
+                                (
+                                    record.audio_id,
+                                    pool.submit(annotate, record, upstream),
+                                )
+                            )
+                            # Reserve the member while its request is in flight.
+                            row[name] = None
                             annotated += 1
+                            if len(jobs) == workers:
+                                append_result(handle, name, jobs.popleft())
+                        while jobs:
+                            append_result(handle, name, jobs.popleft())
                     if waiting:
                         logger.warning(
                             "Stage %s: %d members of %s have no %s result yet",
