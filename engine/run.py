@@ -4,6 +4,7 @@ import argparse
 import logging
 import os
 import re
+import sys
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
@@ -41,7 +42,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "run.yaml"
 DEFAULT_STAGE_WORKERS = 4
 RAW_DIR_NAME = "raw"
-LOG_DIR_NAME = "_shore_logs"
+LOG_DIR_NAME = "logs"
 ENV_PATTERN = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}")
 REQUIRED_KEYS = (
     "data_root",
@@ -104,7 +105,9 @@ def load_config(path: Path) -> Config:
     earlier: list[str] = []
     for stage in cast(list[Config], cfg["stages"]):
         if stage["model"] not in models:
-            raise ValueError(f"Stage {stage['name']} uses unknown model {stage['model']}")
+            raise ValueError(
+                f"Stage {stage['name']} uses unknown model {stage['model']}"
+            )
         if stage["service"] not in services:
             raise ValueError(f"Unknown service: {stage['service']}")
         model = models[cast(str, stage["model"])]
@@ -114,7 +117,9 @@ def load_config(path: Path) -> Config:
         if endpoint == ALIGN_ENDPOINT and "input" not in stage:
             raise ValueError(f"Stage {stage['name']}: align requires an input stage")
         if "input" in stage and endpoint not in (ALIGN_ENDPOINT, RICH_ASR_ENDPOINT):
-            raise ValueError(f"Stage {stage['name']}: {endpoint} does not take an input")
+            raise ValueError(
+                f"Stage {stage['name']}: {endpoint} does not take an input"
+            )
         if "input" in stage and stage["input"] not in earlier:
             raise ValueError(
                 f"Stage {stage['name']}: input {stage['input']} is not an earlier stage"
@@ -157,13 +162,25 @@ def show_status(cfg: Config) -> None:
     logger.info("Annotations: %d", annotations)
 
 
+def runtime_command(command: list[str]) -> list[str]:
+    """Bind Python and console scripts to the interpreter running the pipeline."""
+    executable = Path(sys.executable)
+    if command[0] == "python":
+        command[0] = str(executable)
+    elif "/" not in command[0]:
+        sibling = executable.with_name(command[0])
+        if sibling.is_file():
+            command[0] = str(sibling)
+    return command
+
+
 def service_config(service: Config, model: Config) -> Config:
     """Service settings with the backend command for the selected model."""
     config = dict(service)
     if is_rewrite(model):
         config["command"] = preprocess_command(model, cast(str, config["base_url"]))
     elif "command" in model:
-        config["command"] = model["command"]
+        config["command"] = runtime_command(list(cast(list[str], model["command"])))
     return config
 
 

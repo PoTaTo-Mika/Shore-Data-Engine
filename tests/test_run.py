@@ -30,12 +30,14 @@ from data_process.state import (
     load_rows,
     pipeline_lock,
 )
-from engine.backends import Config, Service, launch
+from engine.backends import Config, Service, backend_env, launch
 from engine.run import (
+    LOG_DIR_NAME,
     expand_env,
     is_rewrite,
     load_config,
     run_pipeline,
+    runtime_command,
     service_config,
     show_status,
 )
@@ -164,7 +166,7 @@ def fake_launch(
 ) -> Callable[[str, Config, Path], Iterator[Service]]:
     @contextmanager
     def launch_stub(name: str, config: Config, log_path: Path) -> Iterator[Service]:
-        assert log_path.parent.name == "_shore_logs"
+        assert log_path.parent.name == LOG_DIR_NAME
         started.append((name, config))
         transport = httpx.MockTransport(lambda request: handler(name, request))
         with httpx.Client(transport=transport) as client:
@@ -195,9 +197,12 @@ class ConfigTests(unittest.TestCase):
     def test_repository_config_binds_every_stage_to_a_service(self) -> None:
         cfg = load_config(REPO_CONFIG)
         stages = cast(list[Config], cfg["stages"])
-        self.assertEqual([s["name"] for s in stages], ["stage1", "stage2", "stage3", "stage4"])
         self.assertEqual(
-            [s["service"] for s in stages], ["preprocess", "omni", "aligner", "rich_asr"]
+            [s["name"] for s in stages], ["stage1", "stage2", "stage3", "stage4"]
+        )
+        self.assertEqual(
+            [s["service"] for s in stages],
+            ["preprocess", "omni", "aligner", "rich_asr"],
         )
         self.assertEqual([s["input"] for s in stages[2:]], ["stage2", "stage2"])
 
@@ -315,8 +320,33 @@ class ConfigTests(unittest.TestCase):
             service("http://omni:3"), {**ASR_MODEL, "command": ["x"]}
         )
         self.assertEqual(config["command"], ["x"])
-        self.assertNotIn(
-            "command", service_config(service("http://omni:3"), ASR_MODEL)
+        self.assertNotIn("command", service_config(service("http://omni:3"), ASR_MODEL))
+
+    def test_service_commands_use_current_runtime(self) -> None:
+        omni = service_config(
+            service("http://omni:3"),
+            {**ASR_MODEL, "command": ["sgl-omni", "serve"]},
+        )
+        align: Config = {
+            "model": "Qwen/Qwen3-ForcedAligner-0.6B",
+            "endpoint": "/v1/audio/align",
+            "command": ["python", "-m", "data_process.align.server"],
+        }
+        self.assertEqual(
+            cast(list[str], omni["command"])[0],
+            str(Path(sys.executable).with_name("sgl-omni")),
+        )
+        self.assertEqual(
+            cast(
+                list[str], service_config(service("http://align:3"), align)["command"]
+            )[0],
+            sys.executable,
+        )
+
+    def test_backend_env_includes_runtime_bin(self) -> None:
+        self.assertEqual(
+            backend_env()["PATH"].split(os.pathsep)[0],
+            str(Path(sys.executable).parent),
         )
 
 
@@ -535,13 +565,17 @@ class PipelineTests(unittest.TestCase):
             )
             self.assertEqual(
                 started[2][1]["command"],
-                ["sgl-omni", "serve", "--model-path", "Qwen/Qwen3-ASR-1.7B"],
+                runtime_command(
+                    ["sgl-omni", "serve", "--model-path", "Qwen/Qwen3-ASR-1.7B"]
+                ),
             )
 
     def test_stages_resume_without_restarting_backends(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            make_audio_tar(root / "raw" / "en_000.tar", ("album/a.opus", "album/b.opus"))
+            make_audio_tar(
+                root / "raw" / "en_000.tar", ("album/a.opus", "album/b.opus")
+            )
             cfg = pipeline_config(root)
             events: list[str] = []
             self.run_with_backends(cfg, echo(events))
@@ -633,7 +667,9 @@ class PipelineTests(unittest.TestCase):
             for row in rows.values():
                 self.assertEqual(row["stage2"], {"text": " hello "})
                 # The aligner receives the transcript stripped, in its own language names.
-                self.assertEqual(row["stage3"], {"text": "hello", "language": "Chinese"})
+                self.assertEqual(
+                    row["stage3"], {"text": "hello", "language": "Chinese"}
+                )
 
             events.clear()
             self.assertEqual(self.run_with_backends(cfg, echo(events)), [])
@@ -766,7 +802,10 @@ class PipelineTests(unittest.TestCase):
             clean_command = cast(list[str], started[0][1]["command"])
             steps = json.loads(clean_command[clean_command.index("--steps") + 1])
             self.assertEqual(steps[0]["operator"], "mdx_net")
-            self.assertEqual(started[2][1]["command"], alt["command"])
+            self.assertEqual(
+                started[2][1]["command"],
+                runtime_command(list(cast(list[str], alt["command"]))),
+            )
             self.assertIn(b"openai/whisper-large-v3", bodies[-1])
 
     def test_unknown_model_is_rejected(self) -> None:
@@ -804,7 +843,9 @@ class PipelineTests(unittest.TestCase):
             self.run_with_backends(pipeline_config(root), echo(events), only="stage2")
             self.assertFalse((root / "raw" / "en_000.jsonl").exists())
             self.assertFalse((root / "stage1" / "en_000.jsonl").exists())
-            self.assertEqual(set(load_rows(root / "stage1" / "en_001.jsonl")), {"b.opus"})
+            self.assertEqual(
+                set(load_rows(root / "stage1" / "en_001.jsonl")), {"b.opus"}
+            )
 
     def test_asr_progress_is_streamed_to_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -842,7 +883,10 @@ class PipelineTests(unittest.TestCase):
             with self.assertLogs("engine.run", level="INFO") as logs:
                 show_status(pipeline_config(root))
             self.assertTrue(
-                any("Stage stage1 done: 1 tars (pending in raw: 1)" in line for line in logs.output)
+                any(
+                    "Stage stage1 done: 1 tars (pending in raw: 1)" in line
+                    for line in logs.output
+                )
             )
             self.assertTrue(any("Annotations: 1" in line for line in logs.output))
             self.assertTrue(any("('en.tar', 'a.opus')" in line for line in logs.output))
@@ -852,10 +896,7 @@ class PipelineTests(unittest.TestCase):
             root = Path(tmp)
             make_audio_tar(root / "stage1" / "en.tar", ("a.opus",))
             output = annotation_path(root / "stage1" / "en.tar")
-            content = (
-                '{"name": "a.opus", "stage2": {"text": "hi"}}\n'
-                '{"name": "b.op'
-            )
+            content = '{"name": "a.opus", "stage2": {"text": "hi"}}\n{"name": "b.op'
             output.write_text(content, encoding="utf-8")
             with self.assertLogs("engine.run", level="INFO") as logs:
                 show_status(pipeline_config(root))

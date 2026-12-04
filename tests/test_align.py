@@ -5,11 +5,18 @@ import json
 import tempfile
 import unittest
 import urllib.request
+from unittest.mock import Mock
 
 import soundfile as sf
 import torch
 
-from data_process.align.qwen3 import Aligner, Alignment, Word, build_aligner
+from data_process.align.qwen3 import (
+    Aligner,
+    Alignment,
+    Word,
+    build_aligner,
+    encode_timestamp,
+)
 from data_process.align.server import align_route
 from data_process.data_reader import AudioRecord
 
@@ -48,7 +55,9 @@ class AlignerTests(unittest.TestCase):
         self.assertEqual(result.repaired, 0)
 
     def test_mismatched_text_is_low_confidence(self) -> None:
-        (result,) = self.align([self.record], ["今天天气真不错我们出去玩吧"], ["Chinese"])
+        (result,) = self.align(
+            [self.record], ["今天天气真不错我们出去玩吧"], ["Chinese"]
+        )
         self.assertLess(result.conf_mean, MISMATCHED_CONF)
 
     def test_batch_matches_single_calls(self) -> None:
@@ -98,3 +107,14 @@ class AlignRouteTests(unittest.TestCase):
                 "repaired": 0,
             },
         )
+
+
+class NativeAlignerPromptTests(unittest.TestCase):
+    def test_prompt_places_two_timestamp_slots_per_word(self) -> None:
+        processor = Mock()
+        processor.split_words_for_alignment.return_value = ["你", "好"]
+        words, prompt = encode_timestamp(processor, "你好", "Chinese")
+        self.assertEqual(words, ["你", "好"])
+        self.assertEqual(prompt.count("<timestamp>"), 4)
+        self.assertTrue(prompt.startswith("<|audio_start|><|audio_pad|><|audio_end|>"))
+        processor.split_words_for_alignment.assert_called_once_with("你好", "Chinese")

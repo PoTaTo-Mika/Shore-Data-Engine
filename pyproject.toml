@@ -31,7 +31,10 @@ local = [
     "silero-vad",
     "ten-vad",
     "demucs",
-    "qwen-asr",
+    "transformers>=5.19,<6",
+    "safetensors>=0.4",
+    "nagisa>=0.2.11",
+    "soynlp>=0.0.493",
     "onnxruntime>=1.17",
 ]
 crawler = [
@@ -56,7 +59,10 @@ all = [
     "silero-vad",
     "ten-vad",
     "demucs",
-    "qwen-asr",
+    "transformers>=5.19,<6",
+    "safetensors>=0.4",
+    "nagisa>=0.2.11",
+    "soynlp>=0.0.493",
     "onnxruntime>=1.17",
     "requests>=2.31.0",
     "beautifulsoup4>=4.12.0",
@@ -74,7 +80,6 @@ Repository = "https://github.com/PoTaTo-Mika/Shore-Data-Engine"
 
 [tool.uv.sources]
 demucs = { path = "third-party/demucs", editable = true }
-qwen-asr = { path = "third-party/qwen3-asr", editable = true }
 
 [tool.setuptools.packages.find]
 where = ["."]

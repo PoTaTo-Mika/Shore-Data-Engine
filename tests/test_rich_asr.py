@@ -22,7 +22,7 @@ from data_process.dispatch import annotator
 from data_process.rich_asr.insert import TAG, anchor_tags, insert_regex
 from data_process.state import annotation_path, append_record, load_rows
 from engine.export import export_dataset
-from engine.run import DEFAULT_CONFIG, load_config, run_pipeline
+from engine.run import DEFAULT_CONFIG, LOG_DIR_NAME, load_config, run_pipeline
 
 SAMPLE = DEFAULT_CONFIG.parents[2] / "assets" / "sample"
 
@@ -41,6 +41,12 @@ class InsertionTests(unittest.TestCase):
             self.assertEqual(result["rich_text"], rich)
             self.assertEqual(result["drift"] == 0, punctuation == "，")
 
+    def test_trailing_tag_is_moved_before_final_punctuation(self) -> None:
+        result = anchor_tags("[低声]你好。[放慢]", "你好。", 0.08)
+        self.assertIs(result["preserved"], True)
+        self.assertEqual(result["rich_text"], "[低声]你好[放慢]。")
+        self.assertIs(anchor_tags("[低声]你好[放慢]", "你好", 0.08)["preserved"], False)
+
     def test_ambiguous_and_invalid_insertions_do_not_pass(self) -> None:
         for output in (
             "[a[b]]hello",
@@ -50,6 +56,9 @@ class InsertionTests(unittest.TestCase):
             "h[cues]ello",
             "[a][b]hello",
             "hello",
+            "hello[笑]",
+            "[声音或表演描述]hello",
+            "[原文片段]hello",
             "[slow]totally different",
             "[hey\nthere]hello",
         ):
@@ -61,7 +70,8 @@ class InsertionTests(unittest.TestCase):
 
     def test_regex_keeps_whole_words_and_literal_punctuation(self) -> None:
         pattern = insert_regex("好，don't go?")
-        self.assertIsNotNone(re.fullmatch(pattern, "[低声]好，[放慢]don't go?[笑]"))
+        self.assertIsNotNone(re.fullmatch(pattern, "[低声]好，[放慢]don't go?"))
+        self.assertIsNone(re.fullmatch(pattern, "[低声]好，[放慢]don't go?[笑]"))
         self.assertIsNone(re.fullmatch(pattern, "好，do[x]n't go?"))
         self.assertIsNone(re.fullmatch(pattern, "好，don't go!"))
 
@@ -78,7 +88,12 @@ class QwenStageTests(unittest.TestCase):
             self.assertEqual(request.url.path, "/v1/chat/completions")
             body = json.loads(request.content)
             self.assertEqual(body["modalities"], ["text"])
-            audio, prompt = body["messages"][0]["content"]
+            self.assertEqual(
+                [message["role"] for message in body["messages"]],
+                ["system", "user"],
+            )
+            self.assertIn("只输出一行", body["messages"][0]["content"])
+            audio, prompt = body["messages"][1]["content"]
             self.assertIn("测试。", prompt["text"])
             with wave.open(
                 BytesIO(base64.b64decode(audio["input_audio"]["data"]))
@@ -160,7 +175,7 @@ class QwenStageTests(unittest.TestCase):
             try:
                 run_pipeline(cfg, "stage4", 1, False)
             except RuntimeError:
-                log = Path(tmp) / "_shore_logs/stage4.log"
+                log = Path(tmp) / LOG_DIR_NAME / "stage4.log"
                 if log.exists():
                     logging.getLogger(__name__).error(
                         "Backend log tail:\n%s", log.read_text()[-8000:]

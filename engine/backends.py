@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -19,6 +20,14 @@ Config = dict[str, object]
 
 HEALTH_TIMEOUT_S = 5.0
 STOP_TIMEOUT_S = 30.0
+
+
+def backend_env() -> dict[str, str]:
+    """Expose the pipeline interpreter's console scripts to backend children."""
+    env = dict(os.environ)
+    runtime_bin = str(Path(sys.executable).parent)
+    env["PATH"] = runtime_bin + os.pathsep + env.get("PATH", "")
+    return env
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -47,6 +56,7 @@ def launch(name: str, config: Config, log_path: Path) -> Iterator[Service]:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
+                env=backend_env(),
             )
     key_env = cast(str, config.get("api_key_env", ""))
     api_key = os.environ.get(key_env) if key_env else None

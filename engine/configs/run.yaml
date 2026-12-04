@@ -118,7 +118,7 @@ models:
     model: Qwen/Qwen3-ForcedAligner-0.6B
     endpoint: /v1/audio/align
     params: {language: Chinese}
-    command: [python, -m, data_process.align.server, --model-path, Qwen/Qwen3-ForcedAligner-0.6B, --port, "8002"]
+    command: [python, -m, data_process.align.server, --model-path, "${ALIGNER_MODEL_PATH:-checkpoints/Qwen3-ForcedAligner-0.6B}", --port, "8002"]
 
 # stage1 streams raw tars from <data_root>/raw into <data_root>/stage1 (deleting each
 # source tar once published). Align and rich ASR independently consume stage2 text.
