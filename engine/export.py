@@ -167,7 +167,7 @@ def export_record(
                 if TAG.sub("", value) == text:
                     meta["rich_text"] = value
 
-    return {
+    exported: dict[str, object] = {
         "version": SCHEMA_VERSION,
         "name": record.audio_id,
         "duration_ms": duration_ms,
@@ -178,6 +178,12 @@ def export_record(
         "align": align_info,
         "meta": meta,
     }
+    phonemes = asr_raw.get("phonemes")
+    if isinstance(phonemes, str):
+        cleaned_phonemes = unicodedata.normalize("NFC", phonemes.strip())
+        if cleaned_phonemes:
+            exported["phonemes"] = cleaned_phonemes
+    return exported
 
 
 def export_shard(

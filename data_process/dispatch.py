@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from data_process.asr.phoneme import build_phonemizer
 from data_process.data_reader import AudioRecord, Operator
 from data_process.protocol import post
 from data_process.rich_asr.qwen3_omni import RICH_ASR_ENDPOINT, qwen3_annotator
@@ -124,11 +125,33 @@ def asr_annotator(
     base_url: str,
     model: dict[str, object],
     retry: dict[str, object],
+    phoneme: object = None,
 ) -> Annotator:
-    """Return the backend's whole JSON response for a member."""
+    """Return the backend's JSON response, optionally enriched with global IPA phonemes."""
+    raw_params = model.get("params")
+    model_language = (
+        cast(str | None, raw_params.get("language"))
+        if isinstance(raw_params, dict)
+        else None
+    )
+    phonemizer = build_phonemizer(phoneme, model_language=model_language)
 
     def annotate(record: AudioRecord, upstream: object) -> object:
-        return post(client, asr_request(client, base_url, model, record), retry).json()
+        result = post(
+            client, asr_request(client, base_url, model, record), retry
+        ).json()
+        if phonemizer is not None and isinstance(result, dict):
+            text = result.get("text")
+            if isinstance(text, str):
+                language = result.get("language")
+                result = {
+                    **result,
+                    "phonemes": phonemizer(
+                        text,
+                        language if isinstance(language, str) else None,
+                    ),
+                }
+        return result
 
     return annotate
 
@@ -171,6 +194,8 @@ def annotator(
     base_url: str,
     model: dict[str, object],
     retry: dict[str, object],
+    *,
+    phoneme: object = None,
 ) -> Annotator:
     if endpoint_of(model) == ALIGN_ENDPOINT:
         return align_annotator(client, base_url, model, retry)
@@ -178,4 +203,4 @@ def annotator(
         if model.get("adapter") != "qwen3_omni":
             raise ValueError(f"Unsupported rich ASR adapter: {model.get('adapter')}")
         return qwen3_annotator(client, base_url, model, retry)
-    return asr_annotator(client, base_url, model, retry)
+    return asr_annotator(client, base_url, model, retry, phoneme=phoneme)

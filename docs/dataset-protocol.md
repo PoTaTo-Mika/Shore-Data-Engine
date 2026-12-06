@@ -66,6 +66,7 @@
 | `duration_ms` | `integer` | 是 | 音频精确时长（毫秒），必须 `> 0` |
 | `language` | `string \| null` | 否 | 规范短语言标签（如 `"zh"`, `"en"`, `"zh:yue"`, `"ja"`） |
 | `text` | `string` | 是 | 保留完整原始标点的转写文本，UTF-8 NFC，去首尾空白且非空 |
+| `phonemes` | `string` | 否 | 可选全局 IPA 音素字符串（由 `stage2` 的 `phoneme` 配置开启生成，保留标点）；未开启时省略该键以控制数据体积 |
 | `speaker` | `string \| null` | 否 | 说话人标识（建议 `<group>#<spk_id>`）；为空时仅参与标准 TTS，不参与 few-shot / multi-speaker 配对 |
 | `words` | `list[Word] \| null` | 否 | 词/字级强制对齐结果；构造流式/双工交错样本时必填，缺省为 `null` 时仅参与整句 TTS |
 | `align` | `AlignInfo \| null` | 否 | 对齐置信度汇总：`model`, `conf_mean`, `conf_min`, `repaired` |

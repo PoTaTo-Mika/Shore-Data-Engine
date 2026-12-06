@@ -13,6 +13,7 @@ from typing import TextIO, cast
 
 import yaml
 
+from data_process.asr.phoneme import parse_phoneme_config
 from data_process.data_reader import (
     Operator,
     iter_audio,
@@ -21,6 +22,7 @@ from data_process.data_reader import (
 )
 from data_process.dispatch import (
     ALIGN_ENDPOINT,
+    ASR_ENDPOINT,
     RICH_ASR_ENDPOINT,
     annotator,
     endpoint_of,
@@ -124,6 +126,12 @@ def load_config(path: Path) -> Config:
             raise ValueError(
                 f"Stage {stage['name']}: input {stage['input']} is not an earlier stage"
             )
+        if "phoneme" in stage:
+            if endpoint != ASR_ENDPOINT:
+                raise ValueError(
+                    f"Stage {stage['name']}: phoneme is only supported on ASR stages"
+                )
+            parse_phoneme_config(stage["phoneme"])
         earlier.append(cast(str, stage["name"]))
     return cfg
 
@@ -335,6 +343,7 @@ def run_pipeline(
                                     service.base_url,
                                     model,
                                     service.retry,
+                                    phoneme=stage.get("phoneme"),
                                 )
                             upstream = row[input_stage] if input_stage else None
                             jobs.append(

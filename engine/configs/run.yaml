@@ -122,8 +122,9 @@ models:
 
 # stage1 streams raw tars from <data_root>/raw into <data_root>/stage1 (deleting each
 # source tar once published). Align and rich ASR independently consume stage2 text.
+# Set stage2 `phoneme: true` (or a mapping with options) to emit global IPA phonemes.
 stages:
   - {name: stage1, service: preprocess, model: demucs_rms}
-  - {name: stage2, service: omni, model: qwen3_asr}
+  - {name: stage2, service: omni, model: qwen3_asr, phoneme: false}
   - {name: stage3, service: aligner, model: qwen3_align, input: stage2}
   - {name: stage4, service: rich_asr, model: qwen3_omni_rich, input: stage2}

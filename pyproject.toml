@@ -36,6 +36,10 @@ local = [
     "nagisa>=0.2.11",
     "soynlp>=0.0.493",
     "onnxruntime>=1.17",
+    "phonemizer>=3.2",
+]
+phoneme = [
+    "phonemizer>=3.2",
 ]
 crawler = [
     "requests>=2.31.0",
@@ -64,6 +68,7 @@ all = [
     "nagisa>=0.2.11",
     "soynlp>=0.0.493",
     "onnxruntime>=1.17",
+    "phonemizer>=3.2",
     "requests>=2.31.0",
     "beautifulsoup4>=4.12.0",
     "aiohttp>=3.9",
