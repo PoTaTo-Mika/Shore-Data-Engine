@@ -4,6 +4,7 @@ import json
 import mimetypes
 import sys
 import tarfile
+import unicodedata
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -167,7 +168,10 @@ def align_annotator(
     language = cast(str, params["language"])
 
     def annotate(record: AudioRecord, upstream: object) -> object:
-        text = cast(str, cast(dict[str, object], upstream)["text"]).strip()
+        raw_text = upstream.get("text") if isinstance(upstream, dict) else None
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        if not any(unicodedata.category(ch)[0] in ("L", "N") for ch in text):
+            return None
         request = client.build_request(
             "POST",
             base_url + ALIGN_ENDPOINT,

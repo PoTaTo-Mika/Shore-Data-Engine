@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
+
+import yaml
 
 from data_process.codec import audio_duration_ms
 from data_process.data_reader import AudioRecord, iter_audio, iter_tars
@@ -115,22 +117,47 @@ def export_record(
     rich_asr_stage: str | None = None,
     asr_model: str | None = None,
     align_model: str | None = None,
+    rich_asr_model: str | None = None,
     default_language: str | None = None,
     source: str | None = None,
 ) -> dict[str, object] | None:
     """Build one v1.0 utterance record from a tar audio member and its merged stage row."""
-    asr_raw = row.get(asr_stage)
-    if not isinstance(asr_raw, dict):
-        return None
-    text = unicodedata.normalize("NFC", str(asr_raw.get("text", "")).strip())
+    raw_asr = row.get(asr_stage)
+    asr_raw = cast(dict[str, object], raw_asr) if isinstance(raw_asr, dict) else None
+    text = (
+        unicodedata.normalize("NFC", str(asr_raw.get("text", "")).strip())
+        if asr_raw is not None
+        else ""
+    )
+    raw_rich = row.get(rich_asr_stage) if rich_asr_stage else None
+    rich = cast(dict[str, object], raw_rich) if isinstance(raw_rich, dict) else None
+
+    fallback_rich_text: str | None = None
+    if (
+        not text
+        and rich is not None
+        and rich.get("mode") == "audio_only"
+        and rich.get("preserved") is True
+        and isinstance(rich.get("rich_text"), str)
+    ):
+        value = unicodedata.normalize("NFC", rich["rich_text"].strip())
+        recovered = TAG.sub("", value).strip()
+        if recovered:
+            text = recovered
+            fallback_rich_text = value
+
     if not text:
         return None
 
     duration_ms = audio_duration_ms(record)
     language = normalize_language(
-        cast(str | None, asr_raw.get("language")) or default_language
+        (cast(str | None, asr_raw.get("language")) if asr_raw is not None else None)
+        or default_language
     )
-    speaker = cast(str | None, asr_raw.get("speaker") or row.get("speaker"))
+    speaker = cast(
+        str | None,
+        (asr_raw.get("speaker") if asr_raw is not None else None) or row.get("speaker"),
+    )
 
     words: list[dict[str, object]] | None = None
     align_info: dict[str, object] | None = None
@@ -141,8 +168,11 @@ def export_record(
             parsed = parse_words(raw_words, duration_ms)
             if parsed:
                 words = parsed
+                actual_align_model = (
+                    cast(str | None, align_raw.get("model")) or align_model
+                )
                 align_info = {
-                    "model": align_model,
+                    "model": actual_align_model,
                     "conf_mean": round(float(cast(float, align_raw["conf_mean"])), 6),
                     "conf_min": round(float(cast(float, align_raw["conf_min"])), 6),
                     "repaired": int(cast(int, align_raw.get("repaired", 0))),
@@ -151,21 +181,37 @@ def export_record(
     meta: dict[str, object] = {}
     if source:
         meta["source"] = source
-    if asr_model:
-        meta["asr_model"] = asr_model
+    actual_asr_model = (
+        (
+            cast(str | None, rich.get("model"))
+            if fallback_rich_text is not None and rich is not None
+            else (
+                cast(str | None, asr_raw.get("model")) if asr_raw is not None else None
+            )
+        )
+        or (rich_asr_model if fallback_rich_text is not None else None)
+        or asr_model
+    )
+    if actual_asr_model:
+        meta["asr_model"] = actual_asr_model
     for key in ("multi_spk", "sing", "quality", "instruct", "voice_desc", "rich_text"):
         if key in row and row[key] is not None:
             meta[key] = row[key]
 
     if rich_asr_stage:
-        rich = row.get(rich_asr_stage)
         meta.pop("rich_text", None)
-        if isinstance(rich, dict) and rich.get("preserved") is True:
+        if fallback_rich_text is not None:
+            meta["rich_text"] = fallback_rich_text
+        elif rich is not None and rich.get("preserved") is True:
             value = rich.get("rich_text")
             if isinstance(value, str):
                 value = unicodedata.normalize("NFC", value.strip())
                 if TAG.sub("", value) == text:
                     meta["rich_text"] = value
+        if "rich_text" in meta and rich is not None:
+            actual_rich_model = cast(str | None, rich.get("model")) or rich_asr_model
+            if actual_rich_model:
+                meta["rich_asr_model"] = actual_rich_model
 
     exported: dict[str, object] = {
         "version": SCHEMA_VERSION,
@@ -178,7 +224,7 @@ def export_record(
         "align": align_info,
         "meta": meta,
     }
-    phonemes = asr_raw.get("phonemes")
+    phonemes = asr_raw.get("phonemes") if asr_raw is not None else None
     if isinstance(phonemes, str):
         cleaned_phonemes = unicodedata.normalize("NFC", phonemes.strip())
         if cleaned_phonemes:
@@ -196,15 +242,19 @@ def export_shard(
     rich_asr_stage: str | None = None,
     asr_model: str | None = None,
     align_model: str | None = None,
+    rich_asr_model: str | None = None,
     default_language: str | None = None,
     source: str | None = None,
     link_tar: bool = True,
+    observed_models: dict[str, set[str]] | None = None,
 ) -> ExportStats:
     """Export one `<shard>.tar` + runtime `<shard>.jsonl` into canonical v1.0 `<shard>.jsonl`."""
     stats = ExportStats()
     runtime_jsonl = annotation_path(tar_path)
     if not runtime_jsonl.exists():
-        logger.warning("Skipping %s: no runtime jsonl at %s", tar_path.name, runtime_jsonl)
+        logger.warning(
+            "Skipping %s: no runtime jsonl at %s", tar_path.name, runtime_jsonl
+        )
         return stats
 
     rows = load_rows(runtime_jsonl)
@@ -214,7 +264,11 @@ def export_shard(
         with staged.open("w", encoding="utf-8") as handle:
             for record in iter_audio(tar_path, extensions):
                 row = rows.get(record.audio_id)
-                if row is None or asr_stage not in row:
+                has_text_source = row is not None and (
+                    asr_stage in row
+                    or (rich_asr_stage is not None and rich_asr_stage in row)
+                )
+                if not has_text_source or row is None:
                     stats.skipped_missing_asr += 1
                     continue
                 try:
@@ -226,6 +280,7 @@ def export_shard(
                         rich_asr_stage=rich_asr_stage,
                         asr_model=asr_model,
                         align_model=align_model,
+                        rich_asr_model=rich_asr_model,
                         default_language=default_language,
                         source=source,
                     )
@@ -238,6 +293,21 @@ def export_shard(
                 if exported is None:
                     stats.skipped_empty_text += 1
                     continue
+                if observed_models is not None:
+                    meta = cast(dict[str, object], exported["meta"])
+                    if isinstance(meta.get("asr_model"), str):
+                        observed_models.setdefault("asr", set()).add(
+                            cast(str, meta["asr_model"])
+                        )
+                    if isinstance(meta.get("rich_asr_model"), str):
+                        observed_models.setdefault("rich_asr", set()).add(
+                            cast(str, meta["rich_asr_model"])
+                        )
+                    align = exported.get("align")
+                    if isinstance(align, dict) and isinstance(align.get("model"), str):
+                        observed_models.setdefault("align", set()).add(
+                            cast(str, align["model"])
+                        )
                 handle.write(json.dumps(exported, ensure_ascii=False) + "\n")
                 stats.exported += 1
         staged.replace(output_jsonl)
@@ -268,12 +338,13 @@ def resolve_stages(
     asr_stage: str | None,
     align_stage: str | None,
     rich_asr_stage: str | None = None,
-) -> tuple[str, str | None, str | None, str | None, str | None, str | None]:
+) -> tuple[str, str | None, str | None, str | None, str | None, str | None, str | None]:
     """Infer stage names, model IDs and default language from the configured routes."""
     models = cast(dict[str, Config], cfg["models"])
     stages = cast(list[Config], cfg["stages"])
     asr_entry: Config | None = None
     align_entry: Config | None = None
+    rich_entry: Config | None = None
     for stage in stages:
         model = models[cast(str, stage["model"])]
         if is_rewrite(model):
@@ -287,8 +358,10 @@ def resolve_stages(
             asr_stage is None or stage["name"] == asr_stage
         ):
             asr_entry = stage
-        elif endpoint == RICH_ASR_ENDPOINT and rich_asr_stage is None:
-            rich_asr_stage = cast(str, stage["name"])
+        elif endpoint == RICH_ASR_ENDPOINT and (
+            rich_asr_stage is None or stage["name"] == rich_asr_stage
+        ):
+            rich_entry = stage
 
     if asr_stage is None:
         if asr_entry is None:
@@ -298,12 +371,18 @@ def resolve_stages(
         asr_stage = cast(str, asr_entry["name"])
     if align_stage is None and align_entry is not None:
         align_stage = cast(str, align_entry["name"])
+    if rich_asr_stage is None and rich_entry is not None:
+        rich_asr_stage = cast(str, rich_entry["name"])
 
     asr_model_cfg = models[cast(str, asr_entry["model"])] if asr_entry else None
     align_model_cfg = models[cast(str, align_entry["model"])] if align_entry else None
+    rich_model_cfg = models[cast(str, rich_entry["model"])] if rich_entry else None
     asr_model = cast(str | None, asr_model_cfg["model"]) if asr_model_cfg else None
     align_model = (
         cast(str | None, align_model_cfg["model"]) if align_model_cfg else None
+    )
+    rich_asr_model = (
+        cast(str | None, rich_model_cfg["model"]) if rich_model_cfg else None
     )
 
     default_language: str | None = None
@@ -319,6 +398,7 @@ def resolve_stages(
         rich_asr_stage,
         asr_model,
         align_model,
+        rich_asr_model,
         default_language,
     )
 
@@ -342,12 +422,19 @@ def export_dataset(
         else Path(cast(str, cfg["data_root"])) / RAW_DIR_NAME
     ).resolve()
     extensions = set(cast(list[str], cfg["audio_extensions"]))
-    asr_stage, align_stage, rich_asr_stage, asr_model, align_model, inferred_lang = (
-        resolve_stages(cfg, asr_stage, align_stage, rich_asr_stage)
-    )
+    (
+        asr_stage,
+        align_stage,
+        rich_asr_stage,
+        asr_model,
+        align_model,
+        rich_asr_model,
+        inferred_lang,
+    ) = resolve_stages(cfg, asr_stage, align_stage, rich_asr_stage)
     default_language = normalize_language(language) or inferred_lang
 
     total = ExportStats()
+    observed_models: dict[str, set[str]] = {}
     for tar_path in iter_tars(root):
         rel = tar_path.resolve().relative_to(root)
         output_jsonl = (output_dir / rel).with_suffix(".jsonl")
@@ -360,15 +447,38 @@ def export_dataset(
             rich_asr_stage=rich_asr_stage,
             asr_model=asr_model,
             align_model=align_model,
+            rich_asr_model=rich_asr_model,
             default_language=default_language,
             source=source,
             link_tar=link_tar,
+            observed_models=observed_models,
         )
         total.shards += shard_stats.shards
         total.exported += shard_stats.exported
         total.skipped_missing_asr += shard_stats.skipped_missing_asr
         total.skipped_empty_text += shard_stats.skipped_empty_text
         total.skipped_invalid += shard_stats.skipped_invalid
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    export_config = {
+        "schema_version": SCHEMA_VERSION,
+        "stages": {
+            "asr": asr_stage,
+            "align": align_stage,
+            "rich_asr": rich_asr_stage,
+        },
+        "observed_models": {
+            role: sorted(names) for role, names in sorted(observed_models.items())
+        },
+        "default_language": default_language,
+        "source": source,
+        "stats": asdict(total),
+        "pipeline_config": cfg,
+    }
+    (output_dir / "config.yaml").write_text(
+        yaml.safe_dump(export_config, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
     return total
 
 

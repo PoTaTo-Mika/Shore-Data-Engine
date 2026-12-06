@@ -13,7 +13,7 @@ from typing import TextIO, cast
 
 import yaml
 
-from data_process.asr.phoneme import parse_phoneme_config
+from data_process.asr.phoneme import build_phonemizer, parse_phoneme_config
 from data_process.data_reader import (
     Operator,
     iter_audio,
@@ -197,9 +197,17 @@ def route(model: Config) -> str:
     return "rewrite" if is_rewrite(model) else endpoint_of(model)
 
 
-def append_result(handle: TextIO, stage: str, job: tuple[str, Future[object]]) -> None:
+def append_result(
+    handle: TextIO,
+    stage: str,
+    job: tuple[str, Future[object]],
+    model_id: str | None = None,
+) -> None:
     audio_id, result = job
-    append_record(handle, {"name": audio_id, stage: result.result()})
+    value = result.result()
+    if model_id is not None and isinstance(value, dict) and "model" not in value:
+        value = {**value, "model": model_id}
+    append_record(handle, {"name": audio_id, stage: value})
 
 
 def run_pipeline(
@@ -261,6 +269,24 @@ def run_pipeline(
         return
 
     with pipeline_lock(root):
+        # Record the resolved config (including --model overrides) for debugging.
+        overridden = {cast(str, stage["name"]): stage["model"] for stage in stages}
+        effective_cfg = {
+            **cfg,
+            "stages": [
+                {
+                    **stage,
+                    "model": overridden.get(cast(str, stage["name"]), stage["model"]),
+                }
+                for stage in cast(list[Config], cfg["stages"])
+            ],
+        }
+        snapshot_path = root / LOG_DIR_NAME / "run.yaml"
+        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        snapshot_path.write_text(
+            yaml.safe_dump(effective_cfg, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
         # A hard kill can leave a transient tar target behind; no staging data is kept.
         for stale in root.rglob(".*.rewrite"):
             stale.unlink(missing_ok=True)
@@ -308,6 +334,14 @@ def run_pipeline(
                         )
                     continue
 
+                endpoint = endpoint_of(model)
+                model_id = cast(str, model["model"])
+                raw_params = model.get("params")
+                model_language = (
+                    cast(str | None, raw_params.get("language"))
+                    if isinstance(raw_params, dict)
+                    else None
+                )
                 for tar_path in tars:
                     if limit and annotated >= limit:
                         break
@@ -327,12 +361,24 @@ def run_pipeline(
                             row = rows.setdefault(record.audio_id, {})
                             if name in row:
                                 continue
-                            if input_stage and input_stage not in row:
+                            if (
+                                input_stage
+                                and input_stage not in row
+                                and endpoint == ALIGN_ENDPOINT
+                            ):
                                 waiting += 1
                                 continue
                             if limit and annotated >= limit:
                                 break
                             if service is None:
+                                stage_phonemizer = (
+                                    build_phonemizer(
+                                        stage.get("phoneme"),
+                                        model_language=model_language,
+                                    )
+                                    if endpoint == ASR_ENDPOINT
+                                    else None
+                                )
                                 service = stack.enter_context(
                                     launch(
                                         cast(str, stage["service"]), config, log_path
@@ -343,9 +389,9 @@ def run_pipeline(
                                     service.base_url,
                                     model,
                                     service.retry,
-                                    phoneme=stage.get("phoneme"),
+                                    phoneme=stage_phonemizer,
                                 )
-                            upstream = row[input_stage] if input_stage else None
+                            upstream = row.get(input_stage) if input_stage else None
                             jobs.append(
                                 (
                                     record.audio_id,
@@ -356,9 +402,9 @@ def run_pipeline(
                             row[name] = None
                             annotated += 1
                             if len(jobs) == workers:
-                                append_result(handle, name, jobs.popleft())
+                                append_result(handle, name, jobs.popleft(), model_id)
                         while jobs:
-                            append_result(handle, name, jobs.popleft())
+                            append_result(handle, name, jobs.popleft(), model_id)
                     if waiting:
                         logger.warning(
                             "Stage %s: %d members of %s have no %s result yet",

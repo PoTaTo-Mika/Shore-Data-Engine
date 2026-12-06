@@ -11,6 +11,7 @@ import unittest
 import wave
 from io import BytesIO
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 import httpx
@@ -21,8 +22,10 @@ from data_process.data_reader import AudioRecord
 from data_process.dispatch import annotator
 from data_process.rich_asr.utils.insert import TAG, anchor_tags, insert_regex
 from data_process.state import annotation_path, append_record, load_rows
+from engine.backends import Config
 from engine.export import export_dataset
 from engine.run import DEFAULT_CONFIG, LOG_DIR_NAME, load_config, run_pipeline
+from tests.test_run import fake_launch, make_audio_tar, pipeline_config, service
 
 SAMPLE = DEFAULT_CONFIG.parents[2] / "assets" / "sample"
 
@@ -124,7 +127,157 @@ class QwenStageTests(unittest.TestCase):
                     "drift": 0,
                 },
             )
-            self.assertIs(annotate(record, {"text": " "})["preserved"], False)
+
+    def test_stage4_falls_back_to_audio_only_when_text_missing_or_empty(self) -> None:
+        cfg = load_config(DEFAULT_CONFIG)
+        model = cfg["models"]["qwen3_omni_rich"]
+        record = AudioRecord(tar_name="a.tar", audio_id="x.wav", data=b"RIFF")
+        prompts: list[str] = []
+
+        def serve(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            prompts.append(body["messages"][1]["content"][1]["text"])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": "【轻声】自己转写的内容。"},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+            annotate = annotator(
+                client, "http://test", model, cfg["services"]["rich_asr"]["retry"]
+            )
+            for upstream in (None, {"text": "   "}):
+                self.assertEqual(
+                    annotate(record, upstream),
+                    {
+                        "rich_text": "[轻声]自己转写的内容。",
+                        "text": "自己转写的内容。",
+                        "mode": "audio_only",
+                        "preserved": True,
+                        "drift": 0.0,
+                    },
+                )
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(all("未提供参考转写" in item for item in prompts))
+
+    def test_stage4_runs_audio_only_in_pipeline_without_stage2_and_exports(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            out = Path(tmp) / "exported"
+            shard = root / "stage1" / "sample.tar"
+            shard.parent.mkdir(parents=True)
+            shutil.copyfile(SAMPLE / "sample.tar", shard)
+            cfg = pipeline_config(root)
+            cfg["audio_extensions"] = [".wav"]
+            cfg["services"]["rich_asr"] = service("http://rich:4")
+            cfg["models"]["rich"] = {
+                "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+                "endpoint": "/v1/chat/completions",
+                "adapter": "qwen3_omni",
+                "params": {"temperature": 0.2, "max_tokens": 512, "max_drift": 0.08},
+            }
+            cast(list[Config], cfg["stages"]).append(
+                {
+                    "name": "stage4",
+                    "service": "rich_asr",
+                    "model": "rich",
+                    "input": "stage2",
+                }
+            )
+            started: list[tuple[str, Config]] = []
+
+            def handler(name: str, request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {"content": "【平稳】模型自转写。"},
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    },
+                )
+
+            with patch("engine.run.launch", fake_launch(handler, started)):
+                run_pipeline(cfg, "stage4", 0, False)
+
+            rows = load_rows(annotation_path(shard))
+            self.assertEqual(rows["test.wav"]["stage4"]["mode"], "audio_only")
+            self.assertEqual(
+                rows["test.wav"]["stage4"]["model"],
+                "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+            )
+            self.assertEqual(export_dataset(cfg, out).exported, 1)
+            exported = json.loads((out / "sample.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(exported["text"], "模型自转写。")
+            self.assertEqual(exported["meta"]["rich_text"], "[平稳]模型自转写。")
+            self.assertEqual(
+                exported["meta"]["asr_model"], "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+            )
+            self.assertEqual(
+                exported["meta"]["rich_asr_model"], "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+            )
+
+    def test_stage3_returns_null_for_empty_and_punctuation_only_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard = root / "stage1" / "zh_000.tar"
+            make_audio_tar(shard, ("empty.opus", "punct.opus", "ok.opus"))
+            with annotation_path(shard).open("a", encoding="utf-8") as handle:
+                append_record(handle, {"name": "empty.opus", "stage2": {"text": "   "}})
+                append_record(
+                    handle, {"name": "punct.opus", "stage2": {"text": "，。！？"}}
+                )
+                append_record(handle, {"name": "ok.opus", "stage2": {"text": "你好"}})
+
+            cfg = pipeline_config(root)
+            cfg["services"]["aligner"] = service("http://aligner:5")
+            cfg["models"]["align"] = {
+                "model": "Qwen/Qwen3-ForcedAligner-0.6B",
+                "endpoint": "/v1/audio/align",
+                "params": {"language": "Chinese"},
+            }
+            cast(list[Config], cfg["stages"]).append(
+                {
+                    "name": "stage3",
+                    "service": "aligner",
+                    "model": "align",
+                    "input": "stage2",
+                }
+            )
+            calls: list[str] = []
+            started: list[tuple[str, Config]] = []
+
+            def handler(name: str, request: httpx.Request) -> httpx.Response:
+                calls.append(request.url.params["audio_id"])
+                return httpx.Response(200, json={"words": [], "repaired": 0})
+
+            with patch("engine.run.launch", fake_launch(handler, started)):
+                run_pipeline(cfg, "stage3", 0, False)
+
+            self.assertEqual(calls, ["ok.opus"])
+            rows = load_rows(annotation_path(shard))
+            self.assertIsNone(rows["empty.opus"]["stage3"])
+            self.assertIsNone(rows["punct.opus"]["stage3"])
+            self.assertIsInstance(rows["ok.opus"]["stage3"], dict)
+
+            # Rerunning stage3 does not retry the null entries.
+            calls.clear()
+            started.clear()
+            with patch("engine.run.launch", fake_launch(handler, started)):
+                run_pipeline(cfg, "stage3", 0, False)
+            self.assertEqual(calls, [])
+            self.assertEqual(started, [])
 
     def test_export_requires_matching_preserved_text(self) -> None:
         for preserved, rich in [

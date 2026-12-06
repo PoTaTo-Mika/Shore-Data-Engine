@@ -120,4 +120,4 @@ audio_norm    = "raw" | "apbwe+lufs-23"
 python -m engine.export --config engine/configs/run.yaml --output exported_shards
 ```
 
-导出器会按配置将每个 `<shard>.tar` 与其运行期 `<shard>.jsonl` 归并为标准 v1.0 `<shard>.jsonl`（并可选软链或复制 `<shard>.tar` 到输出目录），随后交由 `Hanabi-TTS` 的 `hanabi_tts.datasets.build.build_parquet` 构建训练 Parquet。
+导出器会按配置将每个 `<shard>.tar` 与其运行期 `<shard>.jsonl` 归并为标准 v1.0 `<shard>.jsonl`（可选软链 `<shard>.tar`），并在输出根目录写入包含实际观测模型列表与流水线配置的 `config.yaml` 以便排查模型来源；随后交由 `Hanabi-TTS` 的 `hanabi_tts.datasets.build.build_parquet` 构建训练 Parquet。

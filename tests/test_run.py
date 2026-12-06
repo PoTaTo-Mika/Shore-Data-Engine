@@ -589,8 +589,13 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(
                 {r["name"] for r in records}, {"album/a.opus", "album/b.opus"}
             )
-            # The stage's whole response is stored under its own name, unmodified.
-            self.assertTrue(all(r["stage2"] == {"text": " hello "} for r in records))
+            # The stage's response is stored under its own name with the resolved model id.
+            self.assertTrue(
+                all(
+                    r["stage2"] == {"text": " hello ", "model": "Qwen/Qwen3-ASR-1.7B"}
+                    for r in records
+                )
+            )
             self.assertEqual(list(root.rglob(".*.rewrite")), [])
 
             events.clear()
@@ -640,8 +645,14 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(
                 records,
                 [
-                    {"name": "a.opus", "stage2": {"text": " hello "}},
-                    {"name": "a.opus", "stage3": {"text": " hello "}},
+                    {
+                        "name": "a.opus",
+                        "stage2": {"text": " hello ", "model": "Qwen/Qwen3-ASR-1.7B"},
+                    },
+                    {
+                        "name": "a.opus",
+                        "stage3": {"text": " hello ", "model": "other/asr"},
+                    },
                 ],
             )
 
@@ -665,10 +676,18 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(events, ["omni:asr"] * 2 + ["aligner:align"] * 2)
             rows = load_rows(root / "stage1" / "en_000.jsonl")
             for row in rows.values():
-                self.assertEqual(row["stage2"], {"text": " hello "})
+                self.assertEqual(
+                    row["stage2"],
+                    {"text": " hello ", "model": "Qwen/Qwen3-ASR-1.7B"},
+                )
                 # The aligner receives the transcript stripped, in its own language names.
                 self.assertEqual(
-                    row["stage3"], {"text": "hello", "language": "Chinese"}
+                    row["stage3"],
+                    {
+                        "text": "hello",
+                        "language": "Chinese",
+                        "model": "Qwen/Qwen3-ForcedAligner-0.6B",
+                    },
                 )
 
             events.clear()
@@ -744,9 +763,19 @@ class PipelineTests(unittest.TestCase):
             self.run_with_backends(cfg, handler, overrides=["alt"])
             self.assertIn(b"openai/whisper-large-v3", bodies[0])
             self.assertEqual(
-                load_rows(root / "stage1" / "en_000.jsonl")["a.opus"]["stage3"],
-                {"text": "hello", "language": "Chinese"},
+                load_rows(root / "stage1" / "en_000.jsonl")["a.opus"]["stage2"],
+                {"text": " hello ", "model": "openai/whisper-large-v3"},
             )
+            self.assertEqual(
+                load_rows(root / "stage1" / "en_000.jsonl")["a.opus"]["stage3"],
+                {
+                    "text": "hello",
+                    "language": "Chinese",
+                    "model": "Qwen/Qwen3-ForcedAligner-0.6B",
+                },
+            )
+            snapshot = (root / LOG_DIR_NAME / "run.yaml").read_text(encoding="utf-8")
+            self.assertIn("model: alt", snapshot)
 
     def test_stage_filter_and_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

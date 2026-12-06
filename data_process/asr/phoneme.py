@@ -358,14 +358,20 @@ def build_phonemizer(
     model_language: str | None = None,
 ) -> Phonemizer | None:
     """Build a thread-safe espeak-ng phonemizer from stage config, or None when disabled."""
+    if callable(raw_config):
+        return cast(Phonemizer, raw_config)
     config = parse_phoneme_config(raw_config)
     if not config.enabled:
         return None
     if EspeakBackend is None or Separator is None:
         raise RuntimeError(
             "phonemizer is required when stage phoneme conversion is enabled; "
-            "install it with `pip install 'shore-data-engine[phoneme]'` and ensure "
-            "espeak-ng is installed"
+            "install phonemizer and espeak-ng"
+        )
+    if not EspeakBackend.is_available():
+        raise RuntimeError(
+            "espeak-ng is not available on this system; "
+            "install espeak-ng before enabling phoneme conversion"
         )
 
     fallback_language = espeak_language(config.default_language) or espeak_language(

@@ -71,9 +71,8 @@ class AlignerTests(unittest.TestCase):
                 )
                 self.assertAlmostEqual(word.conf, expected.conf, delta=CONF_NOISE)
 
-    def test_text_without_words_is_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            self.align([self.record], ["，。！"], ["Chinese"])
+    def test_text_without_words_returns_none(self) -> None:
+        self.assertEqual(self.align([self.record], ["，。！"], ["Chinese"]), [None])
 
 
 class AlignRouteTests(unittest.TestCase):
@@ -82,7 +81,7 @@ class AlignRouteTests(unittest.TestCase):
 
         def align(
             records: list[AudioRecord], texts: list[str], languages: list[str]
-        ) -> list[Alignment]:
+        ) -> list[Alignment | None]:
             calls.append((records[0].data, texts[0], languages[0]))
             words = [Word(text="你好", start=0.0, end=0.5, conf=0.95)]
             return [Alignment(words=words, conf_mean=0.95, conf_min=0.95, repaired=0)]
@@ -107,6 +106,24 @@ class AlignRouteTests(unittest.TestCase):
                 "repaired": 0,
             },
         )
+
+    def test_route_returns_null_when_alignment_is_none(self) -> None:
+        def align(
+            records: list[AudioRecord], texts: list[str], languages: list[str]
+        ) -> list[Alignment | None]:
+            return [None]
+
+        payload, content_type = align_route(align)(
+            {
+                "tar_name": "en.tar",
+                "audio_id": "a.opus",
+                "text": "，。！",
+                "language": "Chinese",
+            },
+            b"audio",
+        )
+        self.assertEqual(content_type, "application/json")
+        self.assertIsNone(json.loads(payload))
 
 
 class NativeAlignerPromptTests(unittest.TestCase):

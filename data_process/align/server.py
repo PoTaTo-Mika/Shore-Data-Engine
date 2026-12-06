@@ -19,7 +19,8 @@ def align_route(align: Aligner) -> Route:
             tar_name=query["tar_name"], audio_id=query["audio_id"], data=body
         )
         (result,) = align([record], [query["text"]], [query["language"]])
-        return json.dumps(asdict(result), ensure_ascii=False).encode(), "application/json"
+        payload = None if result is None else asdict(result)
+        return json.dumps(payload, ensure_ascii=False).encode(), "application/json"
 
     return handle
 

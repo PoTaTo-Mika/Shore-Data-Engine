@@ -52,6 +52,11 @@ class FakeEspeakBackend:
     active_calls = 0
     max_concurrent = 0
     state_lock = threading.Lock()
+    available = True
+
+    @staticmethod
+    def is_available() -> bool:
+        return FakeEspeakBackend.available
 
     def __init__(
         self,
@@ -269,6 +274,13 @@ class PhonemeUnitTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "phonemizer is required"),
         ):
             build_phonemizer(True)
+        with (
+            patch("data_process.asr.phoneme.EspeakBackend", FakeEspeakBackend),
+            patch("data_process.asr.phoneme.Separator", FakeSeparator),
+            patch.object(FakeEspeakBackend, "available", False),
+            self.assertRaisesRegex(RuntimeError, "espeak-ng is not available"),
+        ):
+            build_phonemizer(True)
 
     def test_build_phonemizer_caches_backends_and_serializes_threads(self) -> None:
         FakeEspeakBackend.created.clear()
@@ -396,12 +408,37 @@ class PhonemeIntegrationTests(unittest.TestCase):
             rows = load_rows(root / "stage1" / "zh_000.jsonl")
             self.assertEqual(
                 rows["a.opus"]["stage2"],
-                {"text": " hello ", "phonemes": "/en-us:hello/"},
+                {
+                    "text": " hello ",
+                    "phonemes": "/en-us:hello/",
+                    "model": "openai/whisper-large-v3",
+                },
             )
             self.assertEqual(
                 rows["a.opus"]["stage3"],
-                {"text": "hello", "language": "Chinese"},
+                {
+                    "text": "hello",
+                    "language": "Chinese",
+                    "model": "Qwen/Qwen3-ForcedAligner-0.6B",
+                },
             )
+
+    def test_missing_espeak_fails_before_launching_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_audio_tar(root / "stage1" / "zh_000.tar", ("a.opus",))
+            cfg = pipeline_config(root)
+            cast(list[Config], cfg["stages"])[1]["phoneme"] = True
+            started: list[tuple[str, Config]] = []
+            with (
+                patch("data_process.asr.phoneme.EspeakBackend", FakeEspeakBackend),
+                patch("data_process.asr.phoneme.Separator", FakeSeparator),
+                patch.object(FakeEspeakBackend, "available", False),
+                patch("engine.run.launch", fake_launch(echo([]), started)),
+                self.assertRaisesRegex(RuntimeError, "espeak-ng is not available"),
+            ):
+                run_pipeline(cfg, "stage2", 0, False)
+            self.assertEqual(started, [])
 
     def test_export_passes_phonemes_only_when_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

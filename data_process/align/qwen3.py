@@ -45,7 +45,7 @@ class Alignment:
     repaired: int
 
 
-Aligner = Callable[[list[AudioRecord], list[str], list[str]], list[Alignment]]
+Aligner = Callable[[list[AudioRecord], list[str], list[str]], list[Alignment | None]]
 
 
 def load_aligner_model(
@@ -125,6 +125,8 @@ def load_aligner_model(
 
 def encode_timestamp(processor: Any, text: str, language: str) -> tuple[list[str], str]:
     words = cast(list[str], processor.split_words_for_alignment(text, language))
+    if not words:
+        return [], ""
     prompt = AUDIO_PROMPT + TIMESTAMP_SLOT.join(words) + TIMESTAMP_SLOT
     return words, prompt
 
@@ -144,16 +146,22 @@ def build_aligner(params: dict[str, object]) -> Aligner:
 
     def align(
         records: list[AudioRecord], texts: list[str], languages: list[str]
-    ) -> list[Alignment]:
+    ) -> list[Alignment | None]:
         assert len(records) == len(texts) == len(languages)
-        waveforms = [decode_audio(r, SAMPLE_RATE, 1)[:, 0] for r in records]
         encoded = [
             encode_timestamp(processor, text, language)
             for text, language in zip(texts, languages)
         ]
-        word_lists, prompts = zip(*encoded)
+        active = [index for index, (words, _) in enumerate(encoded) if words]
+        results: list[Alignment | None] = [None] * len(records)
+        if not active:
+            return results
+
+        waveforms = [decode_audio(records[i], SAMPLE_RATE, 1)[:, 0] for i in active]
+        word_lists = [encoded[i][0] for i in active]
+        prompts = [encoded[i][1] for i in active]
         inputs = processor(
-            text=list(prompts),
+            text=prompts,
             audio=waveforms,
             sampling_rate=SAMPLE_RATE,
             return_tensors="pt",
@@ -183,14 +191,15 @@ def build_aligner(params: dict[str, object]) -> Aligner:
         decoded = processor.decode_forced_alignment(
             logits,
             inputs["input_ids"],
-            list(word_lists),
+            word_lists,
             timestamp_token_id,
             timestamp_segment_time,
         )
-        results = []
-        for words, cls, slot_conf, items in zip(
-            word_lists, classes.split(counts), conf.split(counts), decoded
+        for index, cls, slot_conf, items in zip(
+            active, classes.split(counts), conf.split(counts), decoded
         ):
+            if not items:
+                continue
             raw_ms = [
                 round(value * timestamp_segment_time) for value in cls.cpu().tolist()
             ]
@@ -203,21 +212,19 @@ def build_aligner(params: dict[str, object]) -> Aligner:
                 )
             ]
             word_conf = slot_conf.view(-1, 2).min(dim=1).values.cpu().tolist()
-            results.append(
-                Alignment(
-                    words=[
-                        Word(
-                            text=cast(str, item["text"]),
-                            start=float(cast(float, item["start_time"])),
-                            end=float(cast(float, item["end_time"])),
-                            conf=word_conf[i],
-                        )
-                        for i, item in enumerate(items)
-                    ],
-                    conf_mean=sum(word_conf) / len(word_conf),
-                    conf_min=min(word_conf),
-                    repaired=sum(a != b for a, b in zip(fixed_ms, raw_ms)),
-                )
+            results[index] = Alignment(
+                words=[
+                    Word(
+                        text=cast(str, item["text"]),
+                        start=float(cast(float, item["start_time"])),
+                        end=float(cast(float, item["end_time"])),
+                        conf=word_conf[i],
+                    )
+                    for i, item in enumerate(items)
+                ],
+                conf_mean=sum(word_conf) / len(word_conf),
+                conf_min=min(word_conf),
+                repaired=sum(a != b for a, b in zip(fixed_ms, raw_ms)),
             )
         return results
 

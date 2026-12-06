@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+import yaml
 
 from data_process.codec import audio_duration_ms
 from data_process.data_reader import AudioRecord
@@ -96,8 +97,18 @@ class ExportTests(unittest.TestCase):
                         "name": "ep01_000.wav",
                         "stage3": {
                             "words": [
-                                {"text": "你好", "start": 0.08, "end": 0.64, "conf": 0.97},
-                                {"text": "世界", "start": 0.80, "end": 1.44, "conf": 0.92},
+                                {
+                                    "text": "你好",
+                                    "start": 0.08,
+                                    "end": 0.64,
+                                    "conf": 0.97,
+                                },
+                                {
+                                    "text": "世界",
+                                    "start": 0.80,
+                                    "end": 1.44,
+                                    "conf": 0.92,
+                                },
                             ],
                             "conf_mean": 0.945,
                             "conf_min": 0.92,
@@ -105,7 +116,9 @@ class ExportTests(unittest.TestCase):
                         },
                     },
                 )
-                append_record(handle, {"name": "ep01_001.wav", "stage2": {"text": "   "}})
+                append_record(
+                    handle, {"name": "ep01_001.wav", "stage2": {"text": "   "}}
+                )
 
             out_jsonl = out / "zh_000.jsonl"
             stats = export_shard(
@@ -166,7 +179,9 @@ class ExportTests(unittest.TestCase):
             tar_path = root / "stage1" / "sub" / "a.tar"
             write_tar(tar_path, {"clip.wav": make_wav_bytes(1200)})
             with annotation_path(tar_path).open("a", encoding="utf-8") as handle:
-                append_record(handle, {"name": "clip.wav", "stage2": {"text": "测试。"}})
+                append_record(
+                    handle, {"name": "clip.wav", "stage2": {"text": "测试。"}}
+                )
 
             cfg: Config = {
                 "data_root": str(root),
@@ -204,3 +219,79 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(record["language"], "zh")
             self.assertIsNone(record["words"])
             self.assertIsNone(record["align"])
+            exported_cfg = yaml.safe_load(
+                (out / "config.yaml").read_text(encoding="utf-8")
+            )
+            self.assertEqual(exported_cfg["schema_version"], SCHEMA_VERSION)
+            self.assertEqual(
+                exported_cfg["observed_models"], {"asr": ["Qwen/Qwen3-ASR-1.7B"]}
+            )
+            self.assertEqual(exported_cfg["stats"]["exported"], 1)
+
+    def test_export_prefers_runtime_recorded_models_over_config_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            out = Path(tmp) / "out"
+            tar_path = root / "stage1" / "a.tar"
+            write_tar(tar_path, {"clip.wav": make_wav_bytes(1000)})
+            with annotation_path(tar_path).open("a", encoding="utf-8") as handle:
+                append_record(
+                    handle,
+                    {
+                        "name": "clip.wav",
+                        "stage2": {
+                            "text": "你好。",
+                            "model": "openai/whisper-large-v3",
+                        },
+                        "stage3": {
+                            "words": [
+                                {"text": "你好", "start": 0.1, "end": 0.8, "conf": 0.95}
+                            ],
+                            "conf_mean": 0.95,
+                            "conf_min": 0.95,
+                            "repaired": 0,
+                            "model": "custom/aligner-v2",
+                        },
+                    },
+                )
+            cfg: Config = {
+                "data_root": str(root),
+                "audio_extensions": [".wav"],
+                "services": {},
+                "models": {
+                    "clean": {"operators": [{"operator": "rms_vad"}]},
+                    "asr": {
+                        "model": "Qwen/Qwen3-ASR-1.7B",
+                        "params": {"language": "Chinese", "response_format": "json"},
+                    },
+                    "align": {
+                        "model": "Qwen/Qwen3-ForcedAligner-0.6B",
+                        "endpoint": "/v1/audio/align",
+                        "params": {"language": "Chinese"},
+                    },
+                },
+                "stages": [
+                    {"name": "stage1", "service": "preprocess", "model": "clean"},
+                    {"name": "stage2", "service": "omni", "model": "asr"},
+                    {
+                        "name": "stage3",
+                        "service": "aligner",
+                        "model": "align",
+                        "input": "stage2",
+                    },
+                ],
+            }
+            export_dataset(cfg, out)
+            record = json.loads((out / "a.jsonl").read_text(encoding="utf-8").strip())
+            self.assertEqual(record["meta"]["asr_model"], "openai/whisper-large-v3")
+            self.assertEqual(record["align"]["model"], "custom/aligner-v2")
+            exported_cfg = yaml.safe_load(
+                (out / "config.yaml").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                exported_cfg["observed_models"],
+                {
+                    "align": ["custom/aligner-v2"],
+                    "asr": ["openai/whisper-large-v3"],
+                },
+            )
