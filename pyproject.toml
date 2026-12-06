@@ -93,7 +93,7 @@ namespaces = true
 
 [tool.setuptools.package-data]
 "engine.configs" = ["*.yaml"]
-"data_process.rich_asr" = ["prompt.txt"]
+"data_process.rich_asr.utils" = ["prompt.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

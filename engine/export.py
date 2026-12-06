@@ -17,7 +17,7 @@ from data_process.dispatch import (
     RICH_ASR_ENDPOINT,
     endpoint_of,
 )
-from data_process.rich_asr.insert import TAG
+from data_process.rich_asr.utils.insert import TAG
 from data_process.state import annotation_path, load_rows
 from engine.backends import Config
 from engine.run import DEFAULT_CONFIG, RAW_DIR_NAME, is_rewrite, load_config, stage_dirs

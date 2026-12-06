@@ -19,7 +19,7 @@ import numpy as np
 from data_process.codec import encode_opus
 from data_process.data_reader import AudioRecord
 from data_process.dispatch import annotator
-from data_process.rich_asr.insert import TAG, anchor_tags, insert_regex
+from data_process.rich_asr.utils.insert import TAG, anchor_tags, insert_regex
 from data_process.state import annotation_path, append_record, load_rows
 from engine.export import export_dataset
 from engine.run import DEFAULT_CONFIG, LOG_DIR_NAME, load_config, run_pipeline

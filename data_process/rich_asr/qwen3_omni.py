@@ -10,7 +10,7 @@ import httpx
 
 from data_process.data_reader import AudioRecord
 from data_process.protocol import post
-from data_process.rich_asr.insert import anchor_tags
+from data_process.rich_asr.utils.insert import anchor_tags
 
 RICH_ASR_ENDPOINT = "/v1/chat/completions"
 
@@ -51,7 +51,9 @@ def qwen3_annotator(
     prompt = (
         str(params["prompt"])
         if "prompt" in params
-        else Path(__file__).with_name("prompt.txt").read_text(encoding="utf-8").strip()
+        else (Path(__file__).parent / "utils" / "prompt.txt")
+        .read_text(encoding="utf-8")
+        .strip()
     )
 
     def annotate(record: AudioRecord, upstream: object) -> object:
