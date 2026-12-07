@@ -1,5 +1,5 @@
 [submodule "engine/sglang-omni"]
-	path = engine/sglang-omni
+	path = third-party/sglang-omni
 	url = https://github.com/sgl-project/sglang-omni.git
 	branch = main
 [submodule "third-party/demucs"]
