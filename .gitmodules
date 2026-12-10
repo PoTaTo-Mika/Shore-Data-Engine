@@ -10,3 +10,7 @@
 	path = third-party/qwen3-asr
 	url = https://github.com/QwenLM/Qwen3-ASR.git
 	branch = main
+[submodule "third-party/sushi-roll"]
+	path = third-party/sushi-roll
+	url = https://github.com/PoTaTo-Mika/sushi-roll.git
+	branch = main

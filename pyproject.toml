@@ -81,6 +81,7 @@ Repository = "https://github.com/PoTaTo-Mika/Shore-Data-Engine"
 
 [tool.uv.sources]
 demucs = { path = "third-party/demucs", editable = true }
+sushi-roll = { path = "third-party/sushi-roll", editable = true }
 
 [tool.setuptools.packages.find]
 where = ["."]
