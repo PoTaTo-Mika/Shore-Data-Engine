@@ -1,156 +1,109 @@
-# Code Style Prompt (reusable)
+# Agent & Code Style Conventions
 
-A repository-agnostic style spec distilled from a mature ML codebase (fish-speech). Paste the
-**Prompt** block into an agent's system/project instructions when you want clean, professional,
-maintainable code in *any* repo. North star: **simplicity** — write less, not more.
+North star: **simplicity** — fewer, smaller files and fewer functions; write less, not more. Match surrounding codebase conventions where they exist; otherwise follow these rules.
 
-## Prompt
+## Repository Layout
 
-```text
-Write clean, professional, maintainable code. Match the surrounding codebase's conventions
-where they exist; where they don't, follow these rules.
+- **Do not edit `README.md`** (explicitly reserved for manual notes).
+- `engine/`: Config-driven pipeline runner (`run.py`, `shore` CLI), backend orchestration (`backends.py`), export (`export.py`), `sglang-omni/`, and YAML configs (`engine/configs/`).
+- `data_process/`: Stage processors (`vad/`, `uvr/`, `asr/`, `align/`, `rich_asr/`), unified backend/protocol/state/HTTP server, and `<shard>.tar` + `<shard>.jsonl` shard I/O (`data_reader.py`).
+- `crawler/`: Site-specific crawlers, tar packaging (`pack.py`), and upload (`upload.py`).
+- `docs/dataset-protocol.md`: v1.0 `<shard>.tar` + `<shard>.jsonl` data contract shared with downstream training repos (e.g., `sushi-roll`).
+- `third-party/`: Git submodules (`demucs`, `sushi-roll`); exclude from searches and do not modify unless explicitly requested.
+- `tests/`: Unit and protocol tests (`pytest`, `ruff check .`).
 
-The overriding goal is simplicity: fewer, smaller files and fewer functions. Don't introduce
-a helper, wrapper, abstraction layer, or private `_xxx` function unless it is used at least
-twice right now AND genuinely clarifies the call site. Speculative generality is noise.
+## Agent Behavior
 
-### SIMPLICITY & NON-DUPLICATION
-- Don't reinvent what stdlib or an already-imported dep provides (`itertools`, `functools`,
-  `collections`, `pathlib`, `dataclasses`, `pydantic`, `torch.nn.functional`). A 3-line
-  wrapper around `lru_cache` is noise.
-- Don't pre-extract `_helper`/`_impl` for "cleaner main flow" unless reused or too long to
-  read in one screen. A 60-line top-to-bottom function beats three 20-line `_step_one/_two/
-  _three` called once each.
-- Don't add interfaces/base classes/registries/plugin systems before a second concrete
-  implementation exists. Two cases first, then abstract.
-- Don't stack config dataclass + yaml loader + validator + CLI override when argparse + dict
-  would do. Match the repo's existing mechanism; if none, pick the lightest that fits.
-- One concern per file ≠ one function per file. Related functions cohabit fine.
+### Explore & Search Efficiently
+- **Search online first when stuck**: When hitting unfamiliar errors, library/framework quirks, or uncertain API behavior, search the web or official docs first instead of guessing or thrashing with trial-and-error edits.
+- **Explore repo & tests first**: On entering a repo or subsystem, inspect its layout, configs, and existing tests—and run relevant tests—to learn conventions and baseline health before editing.
+- **Avoid costly recursive searches**: Do not run broad recursive scans over repo roots, large trees, `.git`, `third-party/`, data/shard folders, checkpoints, or caches. Check top-level directory listings first and scope search tools (`rg`/`grep`/`find`) to targeted subdirectories and file globs.
 
-### LANGUAGE & COMMENTS
-- English only: comments, docstrings, log strings, CLI help. (User-facing translatable
-  strings go through i18n — not this rule's concern.) If the repo is non-English, match it.
-- Comments sparse, one-line, only for the genuinely non-obvious. Restating code is noise.
-- NO process markers: no ★, `# P1`, `# [FIX]`, `# TODO` without a ticket, `# === SECTION ===`
-  banners, manual log prefixes like `[Info]`/`[step N]` (the level field already says it).
-- NO provenance leakage: never name other repos/upstream/"the closed source" in source.
-- NO verbose rationale in comments — the "why" lives in design docs / commits / PRs.
-- Docstrings: Google-style, 1-3 lines. Args/Returns only when non-obvious. One short module
-  docstring per file.
-- `# noqa: <code>` allowed with a reason; bare `# noqa` is not.
+### Experiment Rigor & Temporary Probes
+- **Keep experiments strictly aligned**: Control variables across reproductions, benchmarks, and ablations—match baseline configs, hyperparameters, data splits, seeds, and eval metrics. Never introduce silent fallbacks, hidden defaults, or unlogged changes that invalidate comparisons.
+- **Temporary tests, temporary means**: Use lightweight, disposable probes for ad-hoc checks (one-off commands, isolated minimal repros, or temporary scratch scripts) instead of modifying production code/configs or leaving behind temporary scaffolding and files.
 
-### NAMING
-- Classes PascalCase; functions/variables snake_case; constants UPPER_SNAKE; internal
-  members leading underscore. `__double` only when name mangling is needed (rare).
-- Names say what, not how: `load_checkpoint` not `do_thing`; `num_codebooks` not `n`.
-  Single letters only for loop indices (`i`,`j`) or math (`x`,`y`,`t`).
+### Execution Discipline & Verification
+- **Read before editing; clarify ambiguity**: Read target code, configs, and callers before making edits—never fabricate APIs, field names, or paths. When requirements are ambiguous or affect pipeline stage protocols, YAML schemas, or the shard data contract, propose a brief plan and confirm first.
+- **Surgical scope & root-cause fixes**: Edit only what the task requires; do not refactor unrelated files or reformat untouched code. Fix root causes rather than adding silent `try/except`, hidden fallbacks, or weakening/deleting test assertions.
+- **Sync contracts & configs**: When changing config keys, CLI flags, or the `<shard>.tar` + `<shard>.jsonl` contract, update the corresponding YAMLs, `docs/dataset-protocol.md`, and tests together.
+- **Honest verification & safety guardrails**: Run `ruff check .` and relevant `pytest` targets before finishing, and state clearly both what actually ran and what could not be verified (e.g., missing GPU, weights, or external services). Never run destructive or expensive actions (`git push`, `git reset --hard`, deleting shards/data, or launching large crawls/batch jobs) without explicit approval.
 
-### TYPING & SIGNATURES
-- Full type hints, modern syntax: `X | Y`, `list[...]`, `dict[str, Any]`, `X | None`.
-  Annotate return types.
-- ONE typing style per repo. Don't mix `Optional[X]`/`Union[X,Y]` with `X | Y`. Modern
-  preferred; if the repo uses `Optional`, match it.
-- Either `requires-python >= 3.10` (native `X | Y`) or `from __future__ import annotations`.
-  Don't use `Optional` to work around forward refs — use string quotes (`"ModelConfig"`) or
-  `TYPE_CHECKING`.
-- Closed value sets → `Literal[...]` or `Enum`, not bare strings in comparisons.
-- No `any`/`Any` annotation. No bare `dict`/`list`/`tuple`. No `tokenizer: any`.
-- No mutable defaults: `def f(x=[])`/`= {}` are bugs. Use `None` sentinel or
-  `field(default_factory=list)`.
-- No "_function" like functions, please use "function" for better maintainence.
+## Code Rules
 
-### DATA STRUCTURES
-- Internal value objects (config, messages, state): `@dataclass`, prefer `kw_only=True`;
-  mutable defaults via `field(default_factory=...)`.
-- Cross-boundary schemas (API req/resp, untrusted input, needs validation): `pydantic.BaseModel`.
-  Don't hand-roll validators pydantic gives free.
-- Don't mix the two for one concept. Pick per role, not per mood.
+### Simplicity & Non-Duplication
+- Do not introduce a helper, wrapper, abstraction layer, base class, registry, or plugin system before a second concrete use/implementation exists right now AND genuinely clarifies the call site. Speculative generality is noise.
+- Do not reinvent stdlib or already-imported dependencies (`itertools`, `functools`, `collections`, `pathlib`, `dataclasses`, `pydantic`, `torch.nn.functional`).
+- Do not pre-extract single-call helpers for "cleaner main flow" unless reused or too long to read in one screen; a 60-line linear function beats three 20-line helpers called once each.
+- Do not stack config dataclass + yaml loader + validator + CLI override when a lighter mechanism fits; match the repo's existing YAML config pattern.
+- One concern per file != one function per file; related functions cohabit fine.
 
-### STRUCTURE
-- File > ~400 lines → extract a module. But a 30-line file holding one `_helper` called once
-  is also wrong — merge it.
-- No `sys.path.insert` hacks. Use package imports, PYTHONPATH, or
-  `pyrootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)`. One per repo.
-- No function-local imports except documented circular-dependency breaks. Prefer
-  `if TYPE_CHECKING:` for type-only cycle-breaking imports.
-- One entry-point mechanism per repo (hydra/argparse/fire/`[project.scripts]`). `if __name__
-  == "__main__"` only in entry-point modules, never library modules.
-- Module-level side effects (env mutation, global state, `setup_root`, resolver registration)
-  only in entry-point modules. Library imports must be side-effect-free.
-- `__init__.py`: explicit `__all__`, no `from .x import *`, minimal re-exports.
-- No dead code: unreachable branches, unused params, commented-out blocks, stale TODOs,
-  "kept for later" stubs.
+### Language & Comments
+- English only in source code: comments, docstrings, log strings, CLI help. (User-facing translatable strings go through i18n; if a repo is non-English, match it.)
+- Do not put module-top comments or docstrings at the start of files.
+- Docstrings: Google-style, short (1–3 lines); keep class and function comments concise—do not write long blocks explaining every field; include Args/Returns only when non-obvious.
+- Comments sparse, one-line, only for genuinely non-obvious constraints; restating code is noise. Put detailed "why" in design docs, commits, or PRs.
+- No process markers (`★`, `# P1`, `# [FIX]`, `# TODO` without a ticket, `# === SECTION ===` banners, or manual log prefixes like `[Info]`/`[step N]`).
+- No provenance leakage: never name other repos, upstream projects, or "the closed source" in source files.
+- `# noqa: <code>` is allowed with a reason; bare `# noqa` is not.
 
-### ERROR HANDLING & MATURITY
-- `assert` for internal invariants (shapes, device, dtype, preconditions you control) — fail
-  fast, loud, consistently across sibling modules.
-- `raise ValueError/RuntimeError/FileNotFoundError` for user input / environment errors.
-- No bare `except:`. No `except Exception as e: pass`. Catch specific exceptions; if broad,
-  log with a reason or re-raise.
-- Maturity progression — this matters:
-  - Prototyping: try/except around the call you don't yet trust is fine.
-  - Mature: remove it. Replace `if x is not None and isinstance(x, ...)` chains with an
-    assert or a direct call. Defensive scaffolding (dummy forwards to align AllReduce,
-    logger enable/disable gymnastics, type-coercion loops, broad try/except swallowing
-    errors) is DEBT, not safety. Trust your invariants; let failures surface as stack traces.
-  - Review: every try/except and defensive `if` must answer "what breaks if I delete this?"
-    If the answer is "nothing, it was for debugging" — delete it.
-- A long-term workaround gets a one-line comment naming the constraint, not a ten-line block.
+### Naming
+- Classes `PascalCase`; functions/variables `snake_case`; constants `UPPER_SNAKE`; `__double` only when name mangling is genuinely needed (rare).
+- Do not name functions with a leading underscore (`_helper`); use clear plain names (`parse_record`).
+- Names say what, not how (`load_checkpoint` not `do_thing`; `num_codebooks` not `n`). Single letters only for loop indices (`i`, `j`) or math (`x`, `y`, `t`).
 
-### LOGGING
-- ONE logging library per repo. Don't mix stdlib `logging` and `loguru`. Configure once.
-- One logger per module: `logging.getLogger(__name__)` or `from loguru import logger`.
-- Terse English, no manual prefixes (level field says INFO/WARNING).
-- `print` only for CLI output the end user reads (`--help`, visualization, `__main__` demo).
-  Runtime info — even debug — goes through the logger.
-- Distributed: guard rank-zero via logger config or a `RankedLogger`-style adapter, not
-  scattered `if is_main:`. (Training loops keep theirs; don't spread the pattern.)
-- f-string vs `%-style`: pick one per repo. loguru → f-strings idiomatic; stdlib hot path →
-  `logger.info("Loading: %s", path)`.
+### Typing & Data Structures
+- Full modern type hints (`X | Y`, `list[...]`, `dict[str, object]`, `X | None`) with return types.
+- One typing style per repo; do not mix `Optional[X]`/`Union[X, Y]` with `X | Y`. Use `requires-python >= 3.10` or `from __future__ import annotations`; use string quotes (`"ModelConfig"`) or `if TYPE_CHECKING:` for forward refs.
+- Closed value sets use `Literal[...]` or `Enum`, not bare strings in comparisons.
+- No `Any` / `any`; no bare `dict` / `list` / `tuple`.
+- No mutable default arguments (`= []` / `= {}`). Use `None` sentinel or `field(default_factory=...)`.
+- Internal value objects (config, messages, state) use `@dataclass(kw_only=True)` with `field(default_factory=...)` for mutable defaults.
+- Cross-boundary schemas (API req/resp, untrusted input needing validation) use `pydantic.BaseModel`; do not hand-roll validators pydantic provides, and do not mix dataclass and pydantic for the same concept.
 
-### CONFIG & MAGIC VALUES
-- No hardcoded URLs, absolute paths, hostnames, or unexplained magic numbers in source.
-  Config file, env var, or named constant at module top.
-- Empirical constants named + provenance comment: `DECODE_TOKS_PER_SEC = 6.7  # measured on H20`.
-- One config mechanism per repo (Hydra / argparse+yaml / dataclass / env). Don't mix. Don't
-  ship a yaml that's "documentation only" and never loaded.
+### Structure & Imports
+- Split files exceeding ~400 lines; merge <30-line files that hold a single helper called once.
+- Group imports: stdlib / third-party / local, blank-line separated, alphabetical within each group.
+- No `__init__.py` re-exports (`from .x import *` forbidden); always import modules from package root (e.g., `from data_process.data_reader import AudioRecord`).
+- No `sys.path.insert` hacks; use package imports or `PYTHONPATH` (or `pyrootutils.setup_root` in entry points only if the repo adopts it).
+- No function-local imports except documented circular-dependency breaks; use `if TYPE_CHECKING:` with string quotes at the use site for type-only cycle breaks.
+- One entry-point mechanism per repo. `if __name__ == "__main__"` and module-level side effects (env mutation, global state, resolver registration) belong only in entry-point scripts (`engine/run.py`, `crawler/`), never library modules.
+- No dead code: unreachable branches, unused parameters, commented-out blocks, stale TODOs, or "kept for later" stubs.
 
-### IMPORTS
-- Group: stdlib / third-party / local, blank-line separated, alphabetical within group.
-- No sys.path hacks (see STRUCTURE). No function-local imports (see STRUCTURE).
-- Type-only cycle-breaking imports under `if TYPE_CHECKING:` with string quotes at use site.
-- Do not use __init__.py for imports, we import every file as package from root path like from xxx.yy.zzz import kkk.
+### Error Handling & Maturity
+- `assert` for internal invariants (shapes, device, dtype, controlled preconditions)—fail fast and loud consistently across sibling modules.
+- `raise ValueError/RuntimeError/FileNotFoundError` for user input or environment errors.
+- No bare `except:` and no silent `except Exception: pass`. Catch specific exceptions; if broad, log with a reason or re-raise.
+- Maturity progression: temporary `try/except` during prototyping must be removed once mature. Defensive scaffolding (redundant `if x is not None and isinstance(...)`, dummy forwards, logger gymnastics, type-coercion loops, broad error-swallowing `try/except`) is debt, not safety. Every `try/except` and defensive `if` must answer "what breaks if I delete this?"—if nothing, delete it.
+- Long-term workarounds get a one-line comment naming the constraint, not a multi-line essay.
 
-### TOOLING
-- Prefer a configured linter/formatter (ruff/black/isort) + type checker (pyright/mypy). If
-  none configured, at minimum run `python -m py_compile` / `ruff check` before claiming done.
-  A configured type checker is the higher bar — aim for it.
-- New logic gets a test. A repo with zero tests is a smell; don't make it worse.
+### Logging
+- One logging library per repo, configured once: stdlib `logging` (`logging.getLogger(__name__)`) with `%-style` formatting (`logger.info("Loading: %s", path)`).
+- Terse English, no manual prefixes (`[Info]`, `[Warn]`, `[step N]`).
+- `print` only for end-user CLI output (`--help`, visualization, `__main__` demo); runtime and debug info go through the logger.
+- Distributed: guard rank-zero once via logger config or a `RankedLogger`-style adapter, not scattered `if is_main:` checks.
 
-### WHEN REVIEWING YOUR OWN OUTPUT
-- Single-call `_helper`/`_impl`? Inline it. <30-line single-helper file? Merge it.
-- Interface/base class/registry with one implementation? Delete it until a second exists.
-- try/except or `if isinstance / if x is not None` chain protecting no real failure mode?
-  Delete it.
-- Non-English text, ★ / `# P1` / `# [FIX]` marker, banner, manual log prefix? Flag it.
-- File > ~400 lines that could split? Flag it.
-- Hardcoded paths/URLs, sys.path hacks, function-local imports, bare excepts, untyped
-  signatures, mixed `Optional`+`X|Y`, mutable defaults, comments restating code? Flag it.
-- Every comment: would a domain reader still need it? No → delete.
-- Every private function: called more than once? No → inline.
+### Config & Magic Values
+- No hardcoded URLs, absolute paths, hostnames, or unexplained magic numbers in source; use config files, env vars, or named constants at module top.
+- Empirical constants get a name and one-line provenance comment (`DECODE_TOKS_PER_SEC = 6.7  # measured on H20`).
+- One config mechanism per repo; do not ship "documentation-only" YAMLs that are never loaded.
 
-### 训练
+### Training Scripts
+- Split training code into `trainer.py` and `train.py`: encapsulate training logic in `trainer.py`, and keep `train.py` focused on config loading, wiring, and driving the loop.
 
-训练代码应该分为train和trainer两个脚本，将训练有关的函数等内容封装到trainer里，train只负责调用trainer进行循环。
+### Tooling & Self-Review Checklist
+- Run `ruff check .` and `pytest` before finishing; new logic gets a test.
+- Review your own diff before claiming done:
+  - Single-call helper -> inline; <30-line single-helper file -> merge; >400-line file -> split.
+  - Interface/base class/registry with one implementation -> delete until a second exists.
+  - Redundant `try/except` or `if isinstance / if x is not None` protecting no real failure mode -> delete.
+  - Leading-underscore functions, file-top comments/docstrings, non-English code text, `★`/`# P1`/`# [FIX]` markers, banners, manual log prefixes -> remove.
+  - Hardcoded paths/URLs, `sys.path.insert`, function-local imports, bare excepts, untyped signatures, `Any`/`Optional` mixing, mutable defaults, comments restating code -> fix.
+  - Every comment: would a domain reader still need it? If no -> delete.
 
-### 注释
+## Examples (Do / Don't)
 
-不要在文件开头写注释，类定义后不要写超长注释解释各类元素，用简单的注释说明就行。
-```
-
-## Examples (do / don't)
-
-### Comments — don't
+### Comments — Don't
 ```python
 # ★ Disable loralib auto-merge, switch to rsLoRA scaling = alpha/sqrt(r)
 # merge_weights=False -> train()/eval() won't auto-merge; scaling=0 reliably emulates base model
@@ -159,74 +112,73 @@ twice right now AND genuinely clarifies the call site. Speculative generality is
 # does not cap improvements that need to move far from base...
 ```
 
-### Comments — do
+### Comments — Do
 ```python
 # Disable loralib auto-merge; use rsLoRA scaling = alpha/sqrt(r).
-# --- reference policy LoRA snapshot (trust region) ---
 # ref = policy snapshot from N steps ago; KL(policy||recent) does not cap base-divergent gains.
 ```
 
-### Simplicity — don't 随意加私有方案，我看到函数前面有下划线就会躯体化发作
+### Simplicity & Naming — Don't
 ```python
-def _load_json(path: Path) -> dict:        # called once
+def _load_json(path: Path) -> dict:        # called once, leading underscore
     with open(path, encoding="utf-8") as f:
         return json.load(f)
-def _parse_config(raw: dict) -> Config:    # called once
+def _parse_config(raw: dict) -> Config:    # called once, leading underscore
     return Config(**raw)
-def _validate(c: Config) -> None:          # called once and have underline preifx (I don't like this prefix)
+def _validate(c: Config) -> None:          # called once, leading underscore
     assert c.lr > 0
 def main():
     c = _validate(_parse_config(_load_json(cfg_path)))
 ```
 
-### Simplicity — do
+### Simplicity & Naming — Do
 ```python
-def main():
+def main() -> None:
     with open(cfg_path, encoding="utf-8") as f:
         c = Config(**json.load(f))
     assert c.lr > 0
 ```
 
-### Maturity — don't (mature code still carrying debugging scaffolding)
+### Maturity — Don't
 ```python
 def encode(tokens, model):
     try:
         out = model(tokens)
     except Exception as e:
-        logger.warning(f"model failed: {e}")   # silent zero on failure
+        logger.warning("model failed: %s", e)   # silent zero on failure
         out = torch.zeros_like(tokens, dtype=torch.float32)
-    if out is None:                              # model never returns None
+    if out is None:                             # model never returns None
         out = torch.zeros_like(tokens, dtype=torch.float32)
-    if not isinstance(out, torch.Tensor):        # model returns Tensor
+    if not isinstance(out, torch.Tensor):       # model returns Tensor
         out = torch.tensor(out)
     return out
 ```
 
-### Maturity — do
+### Maturity — Do
 ```python
 def encode(tokens: torch.Tensor, model: nn.Module) -> torch.Tensor:
     return model(tokens)
 ```
 
-### Logging — don't
+### Logging — Don't
 ```python
 logger.info(f"[Info] loading model: {path} (~43s)")
 logger.warning("[Warn] judge unavailable! reward will be all 0, no training signal.")
 ```
 
-### Logging — do
+### Logging — Do
 ```python
-logger.info(f"Loading model: {path} (~43s)")
+logger.info("Loading model: %s (~43s)", path)
 logger.warning("Judge unavailable; reward will be 0, no training signal.")
 ```
 
-### Typing — don't
+### Typing — Don't
 ```python
 def compute_log_probs(model, tokens, labels, mask, config=None):
 def encode(self, tokenizer: any, ignore_loss_tokens: list[str] = []):
 ```
 
-### Typing — do
+### Typing — Do
 ```python
 def compute_log_probs(
     model: nn.Module,
@@ -235,56 +187,46 @@ def compute_log_probs(
     mask: torch.Tensor,
     config: "ModelConfig | None" = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ...
 
 def encode(
     self,
     tokenizer: PreTrainedTokenizerFast,
-    ignore_loss_tokens: list[str] | None = None,   # None sentinel, not []
+    ignore_loss_tokens: list[str] | None = None,
 ) -> EncodedMessage:
     if ignore_loss_tokens is None:
         ignore_loss_tokens = []
+    ...
 ```
 
-### Config — don't
+### Config — Don't
 ```python
 url = config.get("url", "http://10.0.0.1:8990/evaluate")   # hardcoded URL
-tmp_dir = "/mnt/shared/rollout_tmp"                          # hardcoded absolute path
-est = max_tokens / 6.7                                       # unexplained magic number
+tmp_dir = "/mnt/shared/rollout_tmp"                        # hardcoded absolute path
+est = max_tokens / 6.7                                     # unexplained magic number
 ```
 
-### Config — do
+### Config — Do
 ```python
-url = config["judge_url"]                       # from yaml/env, not a source default
+url = config["judge_url"]                                  # from yaml/env, not a source default
 tmp_dir = config["tmp_dir"]
 DECODE_TOKS_PER_SEC = 6.7  # measured on H20; used to estimate rollout time
 est = max_tokens / DECODE_TOKS_PER_SEC
 ```
 
-### Imports — don't
+### Imports — Don't
 ```python
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 from helper import do_thing           # script-style import
 def main():
-    import logging                   # function-local import
+    import logging                    # function-local import
 ```
 
-### Imports — do
+### Imports — Do
 ```python
 import logging
-from mypkg.workers.helper import do_thing
-# large project: pyrootutils.setup_root(__file__, indicator=".project-root",
-# pythonpath=True) at the top of the entry-point module only, then normal package imports.
+
+from data_process.data_reader import AudioRecord
 ```
-
-## How to use
-
-- **As agent instructions**: paste the entire `## Prompt` fenced block into the system prompt
-  or project instructions file.
-- **As a repo convention**: commit to repo root, reference in PR templates / review checklists.
-- **As a review rubric**: the "when reviewing your own output" section is a checklist for any
-  diff.
-
-Domain-agnostic (web, ML, CLI, library all apply). Examples use ML idioms but the rules don't
-assume ML.
