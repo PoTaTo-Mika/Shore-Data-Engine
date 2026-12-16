@@ -6,7 +6,7 @@ import os
 import re
 import sys
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TextIO, cast
@@ -37,12 +37,20 @@ from data_process.state import (
     pipeline_lock,
     truncate_torn_tail,
 )
-from engine.backends import Config, Service, launch
+from engine.backends import (
+    Config,
+    Service,
+    gpu_groups,
+    has_port_flag,
+    launch,
+    parse_gpus,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "run.yaml"
 DEFAULT_STAGE_WORKERS = 4
+MAX_REWRITE_TARS = 4
 RAW_DIR_NAME = "raw"
 LOG_DIR_NAME = "logs"
 ENV_PATTERN = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}")
@@ -102,8 +110,19 @@ def load_config(path: Path) -> Config:
             raise ValueError(f"Missing config key: {key}")
     models = cast(dict[str, Config], cfg["models"])
     services = cast(dict[str, Config], cfg["services"])
+    if "gpus" in cfg and cfg["gpus"] is not None and not isinstance(
+        cfg["gpus"], (str, list)
+    ):
+        raise ValueError(f"Invalid gpus config: {cfg['gpus']!r}")
     for model in models.values():
         is_rewrite(model)  # Validate every model is well-formed.
+        if (
+            "gpus_per_replica" in model
+            and int(cast(str | int, model["gpus_per_replica"])) < 1
+        ):
+            raise ValueError(
+                f"gpus_per_replica must be >= 1: {model['gpus_per_replica']!r}"
+            )
     earlier: list[str] = []
     for stage in cast(list[Config], cfg["stages"]):
         if stage["model"] not in models:
@@ -112,6 +131,11 @@ def load_config(path: Path) -> Config:
             )
         if stage["service"] not in services:
             raise ValueError(f"Unknown service: {stage['service']}")
+        if (
+            "gpus_per_replica" in stage
+            and int(cast(str | int, stage["gpus_per_replica"])) < 1
+        ):
+            raise ValueError(f"Stage {stage['name']}: gpus_per_replica must be >= 1")
         model = models[cast(str, stage["model"])]
         if is_rewrite(model) and stage["name"] == RAW_DIR_NAME:
             raise ValueError(f"Rewrite stage cannot be named {RAW_DIR_NAME!r}")
@@ -182,13 +206,23 @@ def runtime_command(command: list[str]) -> list[str]:
     return command
 
 
-def service_config(service: Config, model: Config) -> Config:
-    """Service settings with the backend command for the selected model."""
+def service_config(
+    service: Config,
+    model: Config,
+    cfg: Config | None = None,
+    stage: Config | None = None,
+) -> Config:
+    """Service settings with the backend command and GPU policy for the selected model."""
     config = dict(service)
     if is_rewrite(model):
         config["command"] = preprocess_command(model, cast(str, config["base_url"]))
     elif "command" in model:
         config["command"] = runtime_command(list(cast(list[str], model["command"])))
+    for key in ("gpus", "gpus_per_replica"):
+        for source in (stage, model, service, cfg):
+            if source is not None and key in source and source[key] is not None:
+                config[key] = source[key]
+                break
     return config
 
 
@@ -249,13 +283,27 @@ def run_pipeline(
             stage["model"] = override
 
     if dry_run:
+        gpus = parse_gpus(cfg.get("gpus"))
         for stage in stages:
             src_dir, dst_dir = dirs[cast(str, stage["name"])]
+            model = models[cast(str, stage["model"])]
+            svc_cfg = service_config(
+                services[cast(str, stage["service"])], model, cfg=cfg, stage=stage
+            )
+            stage_gpus = parse_gpus(svc_cfg.get("gpus"))
+            per_replica = int(cast(str | int, svc_cfg.get("gpus_per_replica", 1)))
+            replicas = (
+                max(1, len(gpu_groups(stage_gpus, per_replica)))
+                if "command" in svc_cfg
+                and has_port_flag(cast(list[str], svc_cfg["command"]))
+                else 1
+            )
             logger.info(
-                "Stage %s service=%s model=%s (%s -> %s, %d tars)",
+                "Stage %s service=%s model=%s replicas=%d (%s -> %s, %d tars)",
                 stage["name"],
                 stage["service"],
                 stage["model"],
+                replicas,
                 src_dir,
                 dst_dir,
                 len(iter_tars(src_dir)),
@@ -265,7 +313,11 @@ def run_pipeline(
                 key for key, entry in models.items() if route(entry) == wanted
             )
             logger.info("Models for %s: %s", wanted, ", ".join(keys))
-        logger.info("Dry run: %d stage workers", workers)
+        logger.info(
+            "Dry run: %d workers/replica, gpus=%s",
+            workers,
+            ",".join(gpus) if gpus else "cpu",
+        )
         return
 
     with pipeline_lock(root):
@@ -294,7 +346,9 @@ def run_pipeline(
             annotated = 0
             name = cast(str, stage["name"])
             model = models[cast(str, stage["model"])]
-            config = service_config(services[cast(str, stage["service"])], model)
+            config = service_config(
+                services[cast(str, stage["service"])], model, cfg=cfg, stage=stage
+            )
             log_path = root / LOG_DIR_NAME / f"{name}.log"
             src_dir, dst_dir = dirs[name]
             tars = iter_tars(src_dir)
@@ -304,7 +358,7 @@ def run_pipeline(
                 service: Service | None = None
 
                 if is_rewrite(model):
-                    operator: Operator | None = None
+                    pending_tars: list[tuple[Path, Path]] = []
                     for src_tar in tars:
                         dst_tar = dst_dir / src_tar.relative_to(src_dir)
                         if dst_tar.exists():
@@ -316,22 +370,49 @@ def run_pipeline(
                                 src_tar,
                             )
                             continue
-                        if operator is None:
-                            service = stack.enter_context(
-                                launch(cast(str, stage["service"]), config, log_path)
-                            )
-                            operator = preprocess_operator(
-                                service.client, service.base_url, service.retry
-                            )
+                        pending_tars.append((src_tar, dst_tar))
+                    if not pending_tars:
+                        continue
+                    service = stack.enter_context(
+                        launch(cast(str, stage["service"]), config, log_path)
+                    )
+                    stage_workers = workers * service.replicas
+                    operator = preprocess_operator(
+                        service.client, service.base_url, service.retry
+                    )
+                    tar_concurrency = min(
+                        len(pending_tars), service.replicas, MAX_REWRITE_TARS
+                    )
+                    per_tar_workers = max(
+                        1, (stage_workers + tar_concurrency - 1) // tar_concurrency
+                    )
+
+                    def rewrite_one(
+                        pair: tuple[Path, Path],
+                        op: Operator = operator,
+                        tar_workers: int = per_tar_workers,
+                        stage_name: str = name,
+                    ) -> None:
+                        src_tar, dst_tar = pair
                         members = transform_tar(
-                            src_tar, dst_tar, operator, extensions, workers=workers
+                            src_tar, dst_tar, op, extensions, workers=tar_workers
                         )
                         logger.info(
                             "Stage %s wrote %s with %d audio members",
-                            name,
+                            stage_name,
                             dst_tar.name,
                             members,
                         )
+
+                    if tar_concurrency == 1:
+                        for pair in pending_tars:
+                            rewrite_one(pair)
+                    else:
+                        with ThreadPoolExecutor(max_workers=tar_concurrency) as pool:
+                            for future in [
+                                pool.submit(rewrite_one, pair) for pair in pending_tars
+                            ]:
+                                future.result()
                     continue
 
                 endpoint = endpoint_of(model)
@@ -342,6 +423,8 @@ def run_pipeline(
                     if isinstance(raw_params, dict)
                     else None
                 )
+                pool: ThreadPoolExecutor | None = None
+                max_in_flight = workers
                 for tar_path in tars:
                     if limit and annotated >= limit:
                         break
@@ -353,10 +436,8 @@ def run_pipeline(
                     input_stage = cast(str | None, stage.get("input"))
                     waiting = 0
                     jobs: deque[tuple[str, Future[object]]] = deque()
-                    with (
-                        jsonl.open("a", encoding="utf-8") as handle,
-                        ThreadPoolExecutor(workers) as pool,
-                    ):
+                    running: set[Future[object]] = set()
+                    with jsonl.open("a", encoding="utf-8") as handle:
                         for record in iter_audio(tar_path, extensions):
                             row = rows.setdefault(record.audio_id, {})
                             if name in row:
@@ -384,6 +465,10 @@ def run_pipeline(
                                         cast(str, stage["service"]), config, log_path
                                     )
                                 )
+                                max_in_flight = workers * service.replicas
+                                pool = stack.enter_context(
+                                    ThreadPoolExecutor(max_in_flight)
+                                )
                                 annotate = annotator(
                                     service.client,
                                     service.base_url,
@@ -391,18 +476,19 @@ def run_pipeline(
                                     service.retry,
                                     phoneme=stage_phonemizer,
                                 )
+                            assert pool is not None
                             upstream = row.get(input_stage) if input_stage else None
-                            jobs.append(
-                                (
-                                    record.audio_id,
-                                    pool.submit(annotate, record, upstream),
-                                )
-                            )
+                            future = pool.submit(annotate, record, upstream)
+                            jobs.append((record.audio_id, future))
+                            running.add(future)
                             # Reserve the member while its request is in flight.
                             row[name] = None
                             annotated += 1
-                            if len(jobs) == workers:
-                                append_result(handle, name, jobs.popleft(), model_id)
+                            while len(running) >= max_in_flight:
+                                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                                running.difference_update(done)
+                                while jobs and jobs[0][1].done():
+                                    append_result(handle, name, jobs.popleft(), model_id)
                         while jobs:
                             append_result(handle, name, jobs.popleft(), model_id)
                     if waiting:
@@ -428,6 +514,10 @@ def main() -> None:
         help="Use this models key for the stage of its task; repeatable",
     )
     parser.add_argument(
+        "--gpus",
+        help="Comma-separated GPU ids for multi-replica stages (e.g. 0,1,2,3)",
+    )
+    parser.add_argument(
         "--limit", type=int, default=0, help="Max annotations, 0 means all"
     )
     parser.add_argument("--dry-run", action="store_true")
@@ -439,6 +529,8 @@ def main() -> None:
     # httpx logs every request at INFO, which floods per-member stage logs.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config(args.config)
+    if args.gpus is not None:
+        cfg["gpus"] = args.gpus
     if args.status:
         show_status(cfg)
         return

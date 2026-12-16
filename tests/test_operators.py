@@ -2,10 +2,14 @@
 
 import unittest
 from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import librosa
 import numpy as np
 import soundfile as sf
+import torch
+from demucs.apply import BagOfModels
 
 from data_process.codec import (
     SAMPLE_RATE,
@@ -15,6 +19,7 @@ from data_process.codec import (
     slice_record,
 )
 from data_process.data_reader import AudioRecord
+from data_process.uvr.demucs import build_batch, build_operator, extract_submodels
 from data_process.vad.rms import Slicer, get_rms
 from data_process.vad.silero import plan_segments
 from data_process.vad.ten import find_speech
@@ -146,3 +151,75 @@ class TenSpanTests(unittest.TestCase):
             find_speech([False, True, True, True], min_speech=2, min_silence=2, pad=0),
             [(1, 4)],
         )
+
+
+class StubDemucsSubmodel(torch.nn.Module):
+    def __init__(self, scale: float, segment: float = 0.1) -> None:
+        super().__init__()
+        self.scale = scale
+        self.segment = segment
+        self.samplerate = SAMPLE_RATE
+        self.audio_channels = 2
+        self.sources = ["drums", "bass", "other", "vocals"]
+        self.seen_batches: list[int] = []
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.seen_batches.append(int(x.shape[0]))
+        stems = torch.zeros(
+            x.shape[0], len(self.sources), x.shape[1], x.shape[2], device=x.device
+        )
+        stems[:, 3] = x * self.scale
+        return stems
+
+
+class DemucsTests(unittest.TestCase):
+    def test_build_batch_slices_and_center_pads(self) -> None:
+        mix = torch.arange(12, dtype=torch.float32).reshape(2, 6)
+        batch = build_batch(mix, [0, 4], segment_length=4, valid_length=4, target_batch=3)
+        self.assertEqual(tuple(batch.shape), (3, 2, 4))
+        self.assertTrue(torch.equal(batch[0], mix[:, :4]))
+        self.assertTrue(torch.equal(batch[1], torch.tensor([[3.0, 4.0, 5.0, 0.0], [9.0, 10.0, 11.0, 0.0]])))
+        self.assertTrue(torch.equal(batch[2], torch.zeros(2, 4)))
+
+    def test_batched_bag_of_models_averages_vocals_and_validates_params(self) -> None:
+        sub_a = StubDemucsSubmodel(scale=0.5, segment=0.1)
+        sub_b = StubDemucsSubmodel(scale=1.5, segment=0.1)
+        bag = BagOfModels(
+            [sub_a, sub_b],
+            weights=[[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 3.0]],
+        )
+        # Mock Separator so this runs fast and offline on CPU.
+        fake_sep = SimpleNamespace(
+            samplerate=SAMPLE_RATE,
+            audio_channels=2,
+            model=bag,
+        )
+        submodels, weights, seg_len, valid_len = extract_submodels(bag, 3)
+        self.assertEqual(len(submodels), 2)
+        self.assertEqual(weights, [1.0, 3.0])
+        self.assertEqual(seg_len, valid_len)
+
+        with (
+            patch("data_process.uvr.demucs.torch.cuda.is_available", return_value=False),
+            patch("data_process.uvr.demucs.demucs.api.Separator", return_value=fake_sep),
+        ):
+            op = build_operator({"batch_size": 2, "overlap": 0.25, "compile": False})
+            with self.assertRaises(ValueError):
+                build_operator({"batch_size": 0})
+            with self.assertRaises(ValueError):
+                build_operator({"dtype": "int8"})
+            with self.assertRaises(ValueError):
+                build_operator({"overlap": 1.0})
+            with self.assertRaises(ValueError):
+                build_operator({"stem": "piano"})
+
+        stereo = np.stack([tone(0.35), tone(0.35, 0.25)], axis=1)
+        rec = AudioRecord(tar_name="t.tar", audio_id="a.wav", data=b"", pcm=stereo, pcm_rate=SAMPLE_RATE)
+        (out,) = op(rec)
+        assert out.pcm is not None
+        self.assertEqual(out.pcm.shape, stereo.shape)
+        # Weighted average of scales 0.5 (weight 1) and 1.5 (weight 3) is 1.25.
+        ref = stereo.mean(axis=1)
+        expected = (stereo - ref.mean()) * 1.25 + ref.mean()
+        self.assertLess(float(np.max(np.abs(out.pcm - expected))), 1e-4)
+        self.assertTrue(any(bs == 2 for bs in sub_a.seen_batches))

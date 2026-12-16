@@ -17,8 +17,12 @@ DEFAULT_MAX_SIL_KEPT_MS = 500
 def get_rms(y: np.ndarray, frame_length: int, hop_length: int) -> np.ndarray:
     """Centered frame-wise RMS, matching `librosa.feature.rms` with constant padding."""
     y = np.pad(y, frame_length // 2)
-    frames = np.lib.stride_tricks.sliding_window_view(y, frame_length)[::hop_length]
-    return np.sqrt(np.mean(np.abs(frames) ** 2, axis=-1))
+    cumsum = np.empty(len(y) + 1, dtype=np.float64)
+    cumsum[0] = 0.0
+    np.cumsum(np.square(y, dtype=np.float64), out=cumsum[1:])
+    starts = np.arange(0, len(y) - frame_length + 1, hop_length)
+    mean_sq = (cumsum[starts + frame_length] - cumsum[starts]) / frame_length
+    return np.sqrt(np.maximum(0.0, mean_sq)).astype(np.float32)
 
 
 class Slicer:

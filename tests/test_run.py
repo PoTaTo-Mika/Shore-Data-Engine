@@ -10,10 +10,11 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from typing import cast
 from unittest.mock import patch
 
@@ -30,7 +31,16 @@ from data_process.state import (
     load_rows,
     pipeline_lock,
 )
-from engine.backends import Config, Service, backend_env, launch
+from engine.backends import (
+    Config,
+    Service,
+    backend_env,
+    gpu_groups,
+    has_port_flag,
+    launch,
+    parse_gpus,
+    replace_port,
+)
 from engine.run import (
     LOG_DIR_NAME,
     expand_env,
@@ -161,8 +171,35 @@ def echo(events: list[str]) -> Handler:
     return handle
 
 
+def gpu_echo_server() -> str:
+    return (
+        "import argparse, http.server as h, json, os, time\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--port', type=int, required=True)\n"
+        "p.add_argument('--fail-gpu', default='')\n"
+        "a = p.parse_args()\n"
+        "gpu = os.environ.get('CUDA_VISIBLE_DEVICES', '')\n"
+        "if a.fail_gpu and gpu == a.fail_gpu:\n"
+        "    raise SystemExit(7)\n"
+        "class H(h.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        body = json.dumps({'gpu': gpu, 'port': a.port}).encode()\n"
+        "        self.send_response(200)\n"
+        "        self.send_header('Content-Type', 'application/json')\n"
+        "        self.send_header('Content-Length', str(len(body)))\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(body)\n"
+        "    def do_POST(self):\n"
+        "        _ = self.rfile.read(int(self.headers.get('Content-Length', '0')))\n"
+        "        time.sleep(0.05)\n"
+        "        self.do_GET()\n"
+        "    def log_message(self, *args): pass\n"
+        "h.ThreadingHTTPServer(('127.0.0.1', a.port), H).serve_forever()\n"
+    )
+
+
 def fake_launch(
-    handler: Handler, started: list[tuple[str, Config]]
+    handler: Handler, started: list[tuple[str, Config]], *, replicas: int = 1
 ) -> Callable[[str, Config, Path], Iterator[Service]]:
     @contextmanager
     def launch_stub(name: str, config: Config, log_path: Path) -> Iterator[Service]:
@@ -175,6 +212,7 @@ def fake_launch(
                 base_url=cast(str, config["base_url"]),
                 client=client,
                 retry=RETRY,
+                replicas=replicas,
             )
         started.append((f"stop:{name}", config))
 
@@ -349,6 +387,49 @@ class ConfigTests(unittest.TestCase):
             str(Path(sys.executable).parent),
         )
 
+    def test_gpu_parsing_grouping_and_port_rewriting(self) -> None:
+        self.assertEqual(parse_gpus("0, 2,5"), ["0", "2", "5"])
+        self.assertEqual(parse_gpus([1, 3]), ["1", "3"])
+        self.assertEqual(parse_gpus("none"), [])
+        self.assertEqual(parse_gpus("-1"), [])
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "4,6"}):
+            self.assertEqual(parse_gpus(""), ["4", "6"])
+            self.assertEqual(parse_gpus(None), ["4", "6"])
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}):
+            self.assertEqual(parse_gpus(""), [])
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("engine.backends.detect_gpus", return_value=["0", "1"]),
+        ):
+            self.assertEqual(parse_gpus("auto"), ["0", "1"])
+        with self.assertRaises(ValueError):
+            parse_gpus(123)
+
+        self.assertEqual(gpu_groups(["0", "1", "2", "3"], 1), [["0"], ["1"], ["2"], ["3"]])
+        self.assertEqual(gpu_groups(["0", "1", "2", "3"], 2), [["0", "1"], ["2", "3"]])
+        with self.assertLogs("engine.backends", level="WARNING"):
+            self.assertEqual(gpu_groups(["0", "1", "2"], 2), [["0", "1"]])
+        with self.assertRaises(ValueError):
+            gpu_groups(["0"], 2)
+        with self.assertRaises(ValueError):
+            gpu_groups(["0"], 0)
+
+        self.assertTrue(has_port_flag(["cmd", "--port", "8000"]))
+        self.assertTrue(has_port_flag(["cmd", "--port=8000"]))
+        self.assertFalse(has_port_flag(["cmd", "--host", "127.0.0.1"]))
+        self.assertEqual(
+            replace_port(["cmd", "--port", "8000"], 9001), ["cmd", "--port", "9001"]
+        )
+        self.assertEqual(
+            replace_port(["cmd", "--port=8000"], 9001), ["cmd", "--port=9001"]
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            env = backend_env(["2", "3"], replicas=4)
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "2,3")
+            self.assertIn("OMP_NUM_THREADS", env)
+        with patch.dict(os.environ, {"OMP_NUM_THREADS": "7"}, clear=True):
+            self.assertEqual(backend_env(["0"], replicas=4)["OMP_NUM_THREADS"], "7")
+
 
 class RequestTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -512,6 +593,93 @@ class BackendTests(unittest.TestCase):
             ["a/b_000_000.opus", "a/b_001_000.opus"],
         )
         self.assertTrue(all(r.data[:4] == b"OggS" for r in outputs))
+
+    def test_launch_spawns_one_replica_per_gpu_and_balances_requests(self) -> None:
+        port = free_port()
+        config: Config = {
+            **service(f"http://127.0.0.1:{port}"),
+            "gpus": ["2", "5"],
+            "command": [sys.executable, "-c", gpu_echo_server(), "--port", str(port)],
+        }
+        seen_ports: set[int] = set()
+        seen_gpus: set[str] = set()
+        with launch("multi", config, self.log_path) as svc:
+            self.assertEqual(svc.replicas, 2)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                responses = list(
+                    pool.map(
+                        lambda _: svc.client.post(svc.base_url + "/work").json(),
+                        range(8),
+                    )
+                )
+            for payload in responses:
+                seen_gpus.add(payload["gpu"])
+                seen_ports.add(payload["port"])
+        self.assertEqual(seen_gpus, {"2", "5"})
+        self.assertEqual(len(seen_ports), 2)
+        self.assertTrue((self.log_path.parent / "service.gpu2.log").exists())
+        self.assertTrue((self.log_path.parent / "service.gpu5.log").exists())
+        for used_port in seen_ports:
+            self.assert_port_closes(used_port)
+
+    def test_launch_groups_multiple_gpus_per_replica(self) -> None:
+        port = free_port()
+        config: Config = {
+            **service(f"http://127.0.0.1:{port}"),
+            "gpus": ["0", "1", "2", "3"],
+            "gpus_per_replica": 2,
+            "command": [sys.executable, "-c", gpu_echo_server(), "--port", str(port)],
+        }
+        with launch("tp2", config, self.log_path) as svc:
+            self.assertEqual(svc.replicas, 2)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                gpus = {
+                    payload["gpu"]
+                    for payload in pool.map(
+                        lambda _: svc.client.post(svc.base_url + "/work").json(),
+                        range(6),
+                    )
+                }
+            self.assertEqual(gpus, {"0,1", "2,3"})
+
+    def test_launch_cleans_up_all_replicas_when_one_crashes(self) -> None:
+        port = free_port()
+        config: Config = {
+            **service(f"http://127.0.0.1:{port}"),
+            "gpus": ["0", "1"],
+            "command": [
+                sys.executable,
+                "-c",
+                gpu_echo_server(),
+                "--port",
+                str(port),
+                "--fail-gpu",
+                "1",
+            ],
+        }
+        with (
+            self.assertRaisesRegex(RuntimeError, "exited with code 7"),
+            launch("partial", config, self.log_path),
+        ):
+            pass
+        self.assert_port_closes(port)
+
+    def test_launch_external_service_stays_single_replica(self) -> None:
+        port = free_port()
+        healthy_config: Config = {
+            **service(f"http://127.0.0.1:{port}"),
+            "gpus": ["0"],
+            "command": [sys.executable, "-c", health_server(port)],
+        }
+        external_config: Config = {
+            **service(f"http://127.0.0.1:{port}"),
+            "gpus": ["0", "1"],
+        }
+        with (
+            launch("host", healthy_config, self.log_path),
+            launch("ext", external_config, self.log_path) as svc,
+        ):
+            self.assertEqual(svc.replicas, 1)
 
 
 class PipelineTests(unittest.TestCase):
@@ -862,6 +1030,78 @@ class PipelineTests(unittest.TestCase):
             ):
                 run_pipeline(pipeline_config(root), "stage1", 0, False)
             self.assertEqual(transform.call_args.kwargs["workers"], 3)
+
+    def test_stage_workers_scale_with_replicas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_audio_tar(root / "raw" / "en_000.tar", ("a.opus",))
+            started: list[tuple[str, Config]] = []
+            cfg = pipeline_config(root)
+            cfg["stage_workers"] = 2
+            with (
+                patch("engine.run.launch", fake_launch(echo([]), started, replicas=3)),
+                patch("engine.run.transform_tar", return_value=1) as transform,
+            ):
+                run_pipeline(cfg, "stage1", 0, False)
+            self.assertEqual(transform.call_args.kwargs["workers"], 6)
+
+            shard = root / "stage1" / "batch.tar"
+            make_audio_tar(shard, tuple(f"{i}.opus" for i in range(6)))
+            barrier = Barrier(6, timeout=5)
+
+            def handler(name: str, request: httpx.Request) -> httpx.Response:
+                barrier.wait()
+                return httpx.Response(200, json={"text": "ok"})
+
+            with patch("engine.run.launch", fake_launch(handler, started, replicas=3)):
+                run_pipeline(cfg, "stage2", 0, False)
+            self.assertEqual(
+                list(load_rows(annotation_path(shard))),
+                [f"{i}.opus" for i in range(6)],
+            )
+
+    def test_annotate_continues_past_straggler_while_preserving_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard = root / "stage1" / "batch.tar"
+            make_audio_tar(shard, ("0.opus", "1.opus", "2.opus"))
+            cfg = pipeline_config(root)
+            cfg["stage_workers"] = 2
+            third_started = Event()
+
+            def handler(name: str, request: httpx.Request) -> httpx.Response:
+                body = request.read()
+                if b'filename="0.opus"' in body:
+                    assert third_started.wait(timeout=5), "straggler blocked slot"
+                elif b'filename="2.opus"' in body:
+                    third_started.set()
+                return httpx.Response(200, json={"text": "ok"})
+
+            self.run_with_backends(cfg, handler, only="stage2")
+            self.assertEqual(
+                list(load_rows(annotation_path(shard))),
+                ["0.opus", "1.opus", "2.opus"],
+            )
+
+    def test_rewrite_processes_multiple_tars_concurrently_across_replicas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_audio_tar(root / "raw" / "a.tar", ("a.opus",))
+            make_audio_tar(root / "raw" / "b.tar", ("b.opus",))
+            cfg = pipeline_config(root)
+            cfg["stage_workers"] = 2
+            barrier = Barrier(2, timeout=5)
+            started: list[tuple[str, Config]] = []
+
+            def handler(name: str, request: httpx.Request) -> httpx.Response:
+                barrier.wait()
+                audio_id = request.url.params["audio_id"]
+                return httpx.Response(200, content=tar_body([(audio_id, request.content)]))
+
+            with patch("engine.run.launch", fake_launch(handler, started, replicas=2)):
+                run_pipeline(cfg, "stage1", 0, False)
+            self.assertTrue((root / "stage1" / "a.tar").exists())
+            self.assertTrue((root / "stage1" / "b.tar").exists())
 
     def test_asr_only_processes_tars_published_in_stage1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

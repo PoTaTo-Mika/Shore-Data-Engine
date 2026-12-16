@@ -55,5 +55,9 @@ def serve(host: str, port: int, routes: dict[str, Route]) -> None:
         def log_message(self, format: str, *args: object) -> None:
             pass  # Per-request access logs would flood the stage log.
 
+    class Server(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
     logger.info("Serving %s on %s:%d", ", ".join(routes), host, port)
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    Server((host, port), Handler).serve_forever()

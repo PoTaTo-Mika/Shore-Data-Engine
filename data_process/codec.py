@@ -6,6 +6,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from typing import cast
+
+try:
+    import av
+except ImportError:
+    av = None
+
+try:
+    import soxr
+except ImportError:
+    soxr = None
 
 import numpy as np
 import soundfile as sf
@@ -13,8 +24,12 @@ import soundfile as sf
 from data_process.data_reader import AudioRecord
 
 SAMPLE_RATE = 44100
+OPUS_SAMPLE_RATE = 48000
 OPUS_BITRATE = "128k"
-ENCODE_WORKERS = 4
+OPUS_BITRATE_BPS = 128000
+ENCODE_WORKERS = 8
+FFMPEG_THREADS = 2
+ENCODE_POOL = ThreadPoolExecutor(max_workers=ENCODE_WORKERS)
 
 
 def run_ffmpeg(arguments: list[str], data: bytes | None = None) -> bytes:
@@ -24,6 +39,8 @@ def run_ffmpeg(arguments: list[str], data: bytes | None = None) -> bytes:
         "-hide_banner",
         "-loglevel",
         "error",
+        "-threads",
+        str(FFMPEG_THREADS),
         "-y",
         *arguments,
     ]
@@ -111,6 +128,39 @@ def ensure_encoded(record: AudioRecord) -> AudioRecord:
 def encode_opus(waveform: np.ndarray, sample_rate: int) -> bytes:
     """Encode float PCM shaped (samples,) or (samples, channels) as ogg/opus."""
     channels = 1 if waveform.ndim == 1 else waveform.shape[1]
+    can_pyav = (
+        av is not None
+        and channels in (1, 2)
+        and waveform.size > 0
+        and (sample_rate == OPUS_SAMPLE_RATE or soxr is not None)
+    )
+    if can_pyav:
+        assert av is not None
+        layout = "mono" if channels == 1 else "stereo"
+        pcm = np.ascontiguousarray(waveform, dtype=np.float32)
+        if sample_rate != OPUS_SAMPLE_RATE:
+            assert soxr is not None
+            pcm = np.ascontiguousarray(
+                soxr.resample(pcm, sample_rate, OPUS_SAMPLE_RATE), dtype=np.float32
+            )
+        packed = pcm.reshape(1, -1)
+        buffer = BytesIO()
+        with av.open(buffer, mode="w", format="ogg") as container:
+            stream = cast(
+                av.AudioStream,
+                container.add_stream(
+                    "libopus", rate=OPUS_SAMPLE_RATE, layout=layout
+                ),
+            )
+            stream.codec_context.thread_count = 1
+            stream.codec_context.bit_rate = OPUS_BITRATE_BPS
+            frame = av.AudioFrame.from_ndarray(packed, format="flt", layout=layout)
+            frame.sample_rate = OPUS_SAMPLE_RATE
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode(None):
+                container.mux(packet)
+        return buffer.getvalue()
     return run_ffmpeg(
         [
             "-f",
@@ -159,18 +209,19 @@ def slice_record(
 ) -> list[AudioRecord]:
     """Encode each (start, end) sample range as a `<stem>_<index>.opus` member."""
     stem = str(Path(record.audio_id).with_suffix(""))
-    with ThreadPoolExecutor(max_workers=ENCODE_WORKERS) as pool:
-        encoded = pool.map(
+    encoded = list(
+        ENCODE_POOL.map(
             lambda segment: encode_opus(waveform[segment[0] : segment[1]], sample_rate),
             segments,
         )
-        return [
-            replace(
-                record,
-                audio_id=f"{stem}_{index:03d}.opus",
-                data=data,
-                pcm=None,
-                pcm_rate=0,
-            )
-            for index, data in enumerate(encoded)
-        ]
+    )
+    return [
+        replace(
+            record,
+            audio_id=f"{stem}_{index:03d}.opus",
+            data=data,
+            pcm=None,
+            pcm_rate=0,
+        )
+        for index, data in enumerate(encoded)
+    ]

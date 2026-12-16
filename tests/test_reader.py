@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 from data_process.data_reader import (
     AudioRecord,
@@ -177,6 +178,33 @@ class ParallelTarTests(unittest.TestCase):
             ]
             self.assertEqual(ordered, [*expected, "album/notes.txt"])
             self.assertEqual(staging_files(root), [])
+
+    def test_sliding_window_continues_past_straggler_while_preserving_order(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_tar = root / "raw" / "en.tar"
+            dst_tar = root / "stage1" / "en.tar"
+            make_tar(
+                src_tar,
+                {"0.opus": b"a", "1.opus": b"b", "2.opus": b"c"},
+            )
+            third_started = Event()
+
+            def process(record: AudioRecord) -> list[AudioRecord]:
+                if record.audio_id == "0.opus":
+                    assert third_started.wait(timeout=5), "straggler blocked slot"
+                elif record.audio_id == "2.opus":
+                    third_started.set()
+                return [record]
+
+            self.assertEqual(
+                transform_tar(src_tar, dst_tar, process, {".opus"}, workers=2), 3
+            )
+            with tarfile.open(dst_tar) as tar:
+                ordered = [member.name for member in tar if member.isfile()]
+            self.assertEqual(ordered, ["0.opus", "1.opus", "2.opus"])
 
     def test_interrupted_stage_keeps_src_and_cleans_staging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

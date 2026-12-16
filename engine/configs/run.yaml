@@ -1,8 +1,10 @@
 data_root: data
 audio_extensions: [.opus, .wav, .mp3, .flac, .m4a, .ogg, .aac]
 
-# Maximum concurrent member requests per tar (rewrite and annotate stages).
+# Concurrent member requests per backend replica (total workers = stage_workers * replicas).
 stage_workers: ${SHORE_STAGE_WORKERS:-4}
+# GPU ids for multi-replica stages (e.g. "0,1,2,3"); empty uses CUDA_VISIBLE_DEVICES or all GPUs.
+gpus: ${SHORE_GPUS:-}
 
 # Every stage runs against a backend service, started for the stage and stopped after it.
 # The preprocess backend is the stage dispatch server; the ASR model supplies its command.

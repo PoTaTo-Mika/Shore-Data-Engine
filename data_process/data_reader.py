@@ -2,8 +2,9 @@
 
 import logging
 import tarfile
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -81,13 +82,38 @@ def transform_tar(
             tarfile.open(tmp_path, "w") as dst,
             ThreadPoolExecutor(max_workers=workers) as pool,
         ):
-            members = list(src)
-            for offset in range(0, len(members), workers):
-                jobs: list[tuple[tarfile.TarInfo, AudioRecord | None, bytes | None]] = []
-                for member in members[offset : offset + workers]:
-                    if not member.isfile():
-                        jobs.append((member, None, None))
-                        continue
+            pending: deque[
+                tuple[tarfile.TarInfo, Future[list[AudioRecord]] | None, bytes | None]
+            ] = deque()
+            running: set[Future[list[AudioRecord]]] = set()
+            max_buffered = workers * 4
+
+            def write_head() -> None:
+                nonlocal count
+                member, future, raw = pending.popleft()
+                if future is None:
+                    dst.addfile(member, BytesIO(raw) if raw is not None else None)
+                    return
+                running.discard(future)
+                for output in future.result():
+                    if output.audio_id in names:
+                        raise ValueError(f"Duplicate tar member: {output.audio_id}")
+                    names.add(output.audio_id)
+                    info = tarfile.TarInfo(output.audio_id)
+                    info.size = len(output.data)
+                    info.mtime = member.mtime
+                    info.mode = member.mode
+                    dst.addfile(info, BytesIO(output.data))
+                    count += 1
+
+            def flush_ready() -> None:
+                while pending and (pending[0][1] is None or pending[0][1].done()):
+                    write_head()
+
+            for member in src:
+                if not member.isfile():
+                    pending.append((member, None, None))
+                else:
                     handle = src.extractfile(member)
                     assert handle is not None
                     data = handle.read()
@@ -95,26 +121,21 @@ def transform_tar(
                         record = AudioRecord(
                             tar_name=src_path.name, audio_id=member.name, data=data
                         )
-                        jobs.append((member, record, None))
+                        future = pool.submit(lambda r: list(operator(r)), record)
+                        pending.append((member, future, None))
+                        running.add(future)
                     else:
-                        jobs.append((member, None, data))
-
-                audio = [record for _, record, _ in jobs if record is not None]
-                results = iter(pool.map(lambda record: list(operator(record)), audio))
-                for member, record, raw in jobs:
-                    if record is None:
-                        dst.addfile(member, BytesIO(raw) if raw is not None else None)
-                        continue
-                    for output in next(results):
-                        if output.audio_id in names:
-                            raise ValueError(f"Duplicate tar member: {output.audio_id}")
-                        names.add(output.audio_id)
-                        info = tarfile.TarInfo(output.audio_id)
-                        info.size = len(output.data)
-                        info.mtime = member.mtime
-                        info.mode = member.mode
-                        dst.addfile(info, BytesIO(output.data))
-                        count += 1
+                        pending.append((member, None, data))
+                flush_ready()
+                while len(running) >= workers:
+                    done, _ = wait(running, return_when=FIRST_COMPLETED)
+                    running.difference_update(done)
+                    flush_ready()
+                while len(pending) >= max_buffered:
+                    write_head()
+                    flush_ready()
+            while pending:
+                write_head()
 
         tmp_path.replace(dst_path)
         src_path.unlink()
