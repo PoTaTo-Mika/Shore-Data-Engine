@@ -255,12 +255,15 @@ class ConfigTests(unittest.TestCase):
             if "operators" in entry
         }
         self.assertEqual(chains["demucs_rms"], ["demucs", "rms_vad"])
+        self.assertEqual(chains["demucs_fish_atd"], ["demucs", "fish_atd"])
         for key, operators in chains.items():
             with self.subTest(model=key):
                 self.assertTrue(is_rewrite(models[key]))
                 self.assertTrue(set(operators) <= set(OPERATORS))
                 self.assertIn(operators[0], {"demucs", "mdx_net"})
-                self.assertIn(operators[-1], {"rms_vad", "silero_vad", "ten_vad"})
+                self.assertIn(
+                    operators[-1], {"rms_vad", "silero_vad", "ten_vad", "fish_atd"}
+                )
 
     def test_repository_config_declares_all_asr_models(self) -> None:
         models = cast(dict[str, Config], load_config(REPO_CONFIG)["models"])
@@ -1190,5 +1193,54 @@ class PipelineTests(unittest.TestCase):
     def test_catalog_covers_chainable_operators(self) -> None:
         self.assertEqual(
             set(OPERATORS),
-            {"demucs", "mdx_net", "rms_vad", "silero_vad", "ten_vad"},
+            {"demucs", "mdx_net", "rms_vad", "silero_vad", "ten_vad", "fish_atd"},
         )
+
+    def test_max_audio_s_validates_and_skips_oversized_members(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = pipeline_config(root)
+            cast(list[Config], cfg["stages"])[1]["max_audio_s"] = 0
+            cfg_path = root / "run.yaml"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(cfg_path)
+
+            cast(list[Config], cfg["stages"])[1]["max_audio_s"] = 2.0
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            load_config(cfg_path)
+
+            tar_path = root / "stage1" / "en_000.tar"
+            tar_path.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tar_path, "w") as tar:
+                for name, seconds in (("short.opus", 1.0), ("long.opus", 3.0)):
+                    buf = io.BytesIO()
+                    sf.write(
+                        buf,
+                        np.zeros(int(seconds * 16000), dtype=np.float32),
+                        16000,
+                        format="WAV",
+                        subtype="PCM_16",
+                    )
+                    payload = buf.getvalue()
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    tar.addfile(info, io.BytesIO(payload))
+
+            events: list[str] = []
+            with self.assertLogs("engine.run", level="WARNING"):
+                self.run_with_backends(cfg, echo(events), only="stage2")
+            self.assertEqual(events, ["omni:asr"])
+            rows = load_rows(root / "stage1" / "en_000.jsonl")
+            self.assertEqual(
+                rows["short.opus"]["stage2"],
+                {"text": " hello ", "model": "Qwen/Qwen3-ASR-1.7B"},
+            )
+            self.assertIsNone(rows["long.opus"]["stage2"])
+
+            # Resume skips both annotated and previously skipped members without launching.
+            events.clear()
+            self.assertEqual(
+                self.run_with_backends(cfg, echo(events), only="stage2"), []
+            )
+            self.assertEqual(events, [])

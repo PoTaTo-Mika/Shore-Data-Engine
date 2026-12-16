@@ -11,6 +11,7 @@ import soundfile as sf
 import torch
 from demucs.apply import BagOfModels
 
+from data_process.align.qwen3 import build_aligner
 from data_process.codec import (
     SAMPLE_RATE,
     decode_audio,
@@ -20,6 +21,21 @@ from data_process.codec import (
 )
 from data_process.data_reader import AudioRecord
 from data_process.uvr.demucs import build_batch, build_operator, extract_submodels
+from data_process.vad.fish_atd import (
+    BG_SILENT,
+    BG_SPEAK,
+    BG_THIRD_PARTY,
+    CHUNK_OVERHANG_SAMPLES,
+    CHUNK_SAMPLES,
+    EV_EAGER,
+    EV_RESUMED,
+    EV_TAKEN,
+    EV_TURN_END,
+    extract_atd_spans,
+    plan_atd_segments,
+    split_long_span,
+)
+from data_process.vad.fish_atd import build_operator as build_fish_atd
 from data_process.vad.rms import Slicer, get_rms
 from data_process.vad.silero import plan_segments
 from data_process.vad.ten import find_speech
@@ -105,6 +121,32 @@ class RmsSlicerTests(unittest.TestCase):
     def test_short_audio_is_kept_whole(self) -> None:
         slicer = Slicer(sr=SAMPLE_RATE)
         self.assertEqual(slicer.slice(tone(1.0)), [(0, SAMPLE_RATE)])
+        self.assertEqual(slicer.slice(np.zeros(0, dtype=np.float32)), [])
+
+    def test_max_length_splits_continuous_audio_at_quietest_frame(self) -> None:
+        # Continuous audio above threshold with a quieter dip near 2.0s.
+        waveform = np.concatenate([tone(1.8, 0.5), tone(0.4, 0.1), tone(2.8, 0.5)])
+        slicer = Slicer(
+            sr=SAMPLE_RATE,
+            threshold=-40.0,
+            min_length=1000,
+            min_interval=300,
+            hop_size=10,
+            max_sil_kept=100,
+            max_length=2500,
+        )
+        ranges = slicer.slice(waveform)
+        self.assertGreaterEqual(len(ranges), 2)
+        self.assertEqual(ranges[0][0], 0)
+        self.assertEqual(ranges[-1][1], len(waveform))
+        # First cut should land inside the 1.8s..2.2s dip.
+        first_cut_s = ranges[0][1] / SAMPLE_RATE
+        self.assertGreaterEqual(first_cut_s, 1.75)
+        self.assertLessEqual(first_cut_s, 2.25)
+        for start, end in ranges:
+            self.assertLessEqual((end - start) / SAMPLE_RATE, 2.55)
+        with self.assertRaises(ValueError):
+            Slicer(sr=SAMPLE_RATE, min_length=5000, max_length=2000)
 
 
 class SileroPlanTests(unittest.TestCase):
@@ -223,3 +265,200 @@ class DemucsTests(unittest.TestCase):
         expected = (stereo - ref.mean()) * 1.25 + ref.mean()
         self.assertLess(float(np.max(np.abs(out.pcm - expected))), 1e-4)
         self.assertTrue(any(bs == 2 for bs in sub_a.seen_batches))
+
+
+class StubAtdEngine:
+    turn_names = (
+        BG_SILENT,
+        BG_SPEAK,
+        BG_THIRD_PARTY,
+        EV_TAKEN,
+        "<|user_backchannel|>",
+        EV_EAGER,
+        EV_RESUMED,
+        EV_TURN_END,
+    )
+
+    def __init__(self, script: list[str]) -> None:
+        self.script = script
+        self.warmed = False
+        self.resets = 0
+        self.step_lengths: list[int] = []
+        self.cursor = 0
+
+    def warmup(self, n_chunks: int = 3) -> None:
+        self.warmed = True
+
+    def reset(self) -> None:
+        self.resets += 1
+        self.cursor = 0
+
+    def step(self, pcm_new: np.ndarray, playing: bool = False) -> SimpleNamespace:
+        self.step_lengths.append(len(pcm_new))
+        tok = (
+            self.script[self.cursor]
+            if self.cursor < len(self.script)
+            else BG_SILENT
+        )
+        self.cursor += 1
+        probs = tuple(1.0 if name == tok else 0.0 for name in self.turn_names)
+        return SimpleNamespace(decoded_token=tok, probs=probs)
+
+
+class FishAtdTests(unittest.TestCase):
+    def test_extract_spans_preserves_onset_splits_eager_and_handles_timeout(
+        self,
+    ) -> None:
+        tokens = [
+            BG_SILENT,
+            BG_SPEAK,  # chunk 1: onset before EV_TAKEN
+            EV_TAKEN,  # chunk 2
+            BG_SPEAK,  # chunk 3
+            EV_EAGER,  # chunk 4: soft boundary -> closes (1, 4, False)
+            EV_RESUMED,  # chunk 5
+            BG_SPEAK,  # chunk 6
+            BG_SILENT,  # chunk 7
+            EV_TURN_END,  # chunk 8: hard boundary -> closes (5, 7, True)
+            BG_THIRD_PARTY,  # chunk 9: ignored
+            BG_SPEAK,  # chunk 10: orphan voice without EV_TAKEN
+            BG_SILENT,
+            BG_SILENT,
+            BG_SILENT,  # chunk 13: k - last_voice == 3 -> closes (10, 11, True)
+        ]
+        spans = extract_atd_spans(tokens, split_on_eager=True, max_silence_chunks=3)
+        self.assertEqual(spans, [(1, 4, False), (5, 7, True), (10, 11, True)])
+
+        no_eager = extract_atd_spans(tokens, split_on_eager=False, max_silence_chunks=3)
+        self.assertEqual(no_eager, [(1, 7, True), (10, 11, True)])
+
+    def test_split_long_span_picks_strongest_boundary_score(self) -> None:
+        scores = [0.05] * 30
+        scores[14] = 0.95  # chunk 14 -> boundary at chunk 15
+        pieces = split_long_span(
+            0, 26, scores, target_chunks=12, max_chunks=20, min_chunks=5
+        )
+        self.assertEqual(pieces, [(0, 15), (15, 26)])
+
+    def test_plan_segments_merges_splits_and_pads_without_overlap(self) -> None:
+        # Two short spans separated by 0.64s merge; third span far away stays separate.
+        spans = [(0, 10, False), (12, 20, True), (40, 50, True)]
+        scores = [0.1] * 60
+        planned = plan_atd_segments(
+            spans,
+            scores,
+            duration_s=20.0,
+            target_s=10.0,
+            max_s=15.0,
+            min_s=1.5,
+            strict_gap_s=0.5,
+            loose_gap_s=1.5,
+            pad_s=0.2,
+        )
+        self.assertEqual(len(planned), 2)
+        self.assertAlmostEqual(planned[0][0], 0.0, places=3)
+        self.assertAlmostEqual(planned[0][1], 20 * 0.32 + 0.2, places=3)
+        self.assertAlmostEqual(planned[1][0], 40 * 0.32 - 0.2, places=3)
+        self.assertAlmostEqual(planned[1][1], 50 * 0.32 + 0.2, places=3)
+
+        # Close non-merged spans (gap 0.32s) clamp pad at midpoint to avoid overlap.
+        tight = plan_atd_segments(
+            [(0, 10, True), (11, 21, True)],
+            scores,
+            duration_s=10.0,
+            target_s=2.0,
+            max_s=4.0,
+            min_s=1.0,
+            strict_gap_s=0.1,
+            loose_gap_s=0.1,
+            pad_s=0.5,
+        )
+        self.assertEqual(len(tight), 2)
+        self.assertLessEqual(tight[0][1], tight[1][0] + 1e-6)
+
+    def test_build_operator_streams_chunks_and_validates_params(self) -> None:
+        script = (
+            [BG_SILENT]
+            + [BG_SPEAK] * 6
+            + [EV_EAGER, EV_TURN_END]
+            + [BG_SILENT] * 10
+        )
+        stub = StubAtdEngine(script)
+        with (
+            patch("data_process.vad.fish_atd.torch.cuda.is_available", return_value=False),
+            patch("data_process.vad.fish_atd.resolve_model_dir", return_value=SimpleNamespace()),
+            patch(
+                "data_process.vad.fish_atd.load_streaming_engine_class",
+                return_value=lambda *args, **kwargs: stub,
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                build_fish_atd({"target_s": 20.0, "max_s": 10.0})
+            with self.assertRaises(ValueError):
+                build_fish_atd({"max_silence_chunks": 0})
+            op = build_fish_atd(
+                {
+                    "model_path": "unused",
+                    "target_s": 10.0,
+                    "max_s": 15.0,
+                    "min_s": 1.0,
+                    "tail_silence_s": 0.5,
+                }
+            )
+
+        self.assertTrue(stub.warmed)
+        stereo = np.stack([tone(3.0), tone(3.0)], axis=1)
+        rec = AudioRecord(
+            tar_name="t.tar", audio_id="clip.wav", data=b"", pcm=stereo, pcm_rate=SAMPLE_RATE
+        )
+        outputs = op(rec)
+        self.assertEqual(stub.resets, 1)
+        self.assertEqual(stub.step_lengths[0], CHUNK_SAMPLES + CHUNK_OVERHANG_SAMPLES)
+        self.assertTrue(all(n == CHUNK_SAMPLES for n in stub.step_lengths[1:]))
+        self.assertEqual([r.audio_id for r in outputs], ["clip_000.opus"])
+        self.assertEqual(outputs[0].data[:4], b"OggS")
+        # Short audio under min_s returns no segments without stepping the engine.
+        short = np.stack([tone(0.2), tone(0.2)], axis=1)
+        self.assertEqual(
+            op(AudioRecord(tar_name="t.tar", audio_id="s.wav", data=b"", pcm=short, pcm_rate=SAMPLE_RATE)),
+            [],
+        )
+
+
+class AlignerGuardTests(unittest.TestCase):
+    def test_oversized_audio_is_skipped_before_model_forward(self) -> None:
+        calls: list[int] = []
+
+        class FakeModel:
+            device = torch.device("cpu")
+            dtype = torch.float32
+
+            def __call__(self, **kwargs: object) -> object:
+                calls.append(1)
+                raise AssertionError("model should not be called for skipped audio")
+
+        class FakeProcessor:
+            def split_words_for_alignment(self, text: str, language: str) -> list[str]:
+                return text.split()
+
+        fake_cfg = SimpleNamespace(
+            timestamp_token_id=1,
+            timestamp_segment_time=80.0,
+            num_labels=10,  # max alignable duration = 0.8s
+            audio_config=SimpleNamespace(n_window=50),
+        )
+        with (
+            patch(
+                "data_process.align.qwen3.load_aligner_model",
+                return_value=(FakeModel(), FakeProcessor(), fake_cfg),
+            ),
+            patch(
+                "data_process.align.qwen3.decode_audio",
+                return_value=np.zeros((16000 * 2, 1), dtype=np.float32),
+            ),
+        ):
+            align = build_aligner({"model_path": "unused"})
+            rec = AudioRecord(tar_name="t.tar", audio_id="long.opus", data=b"x")
+            with self.assertLogs("data_process.align.qwen3", level="WARNING"):
+                result = align([rec], ["hello world"], ["English"])
+        self.assertEqual(result, [None])
+        self.assertEqual(calls, [])

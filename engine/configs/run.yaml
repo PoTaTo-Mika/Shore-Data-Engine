@@ -46,10 +46,20 @@ services:
 # n_fft / dim_f / dim_t / compensate are per-checkpoint (these match Kim_Vocal_2).
 models:
   # preprocess: served by data_process.dispatch at /v1/audio/process.
+  demucs_fish_atd:
+    operators:
+      - {operator: demucs, params: {model: htdemucs}}
+      - operator: fish_atd
+        params:
+          model_path: ${ATD_MODEL_PATH:-fishaudio/realtime1-mini-atd}
+          target_s: 15.0
+          max_s: 25.0
+          min_s: 1.5
+          pad_s: 0.15
   demucs_rms:
     operators:
       - {operator: demucs, params: {model: htdemucs}}
-      - {operator: rms_vad, params: {threshold: -30.0, min_length: 10000}}
+      - {operator: rms_vad, params: {threshold: -30.0, min_length: 10000, max_length: 30000}}
   demucs_silero:
     operators:
       - {operator: demucs, params: {model: htdemucs}}
@@ -73,7 +83,7 @@ models:
   qwen3_asr:
     model: Qwen/Qwen3-ASR-1.7B
     params: {language: zh, response_format: json}
-    command: [sgl-omni, serve, --model-path, checkpoints/Qwen3-ASR-1.7B, --model-name, Qwen/Qwen3-ASR-1.7B, --port, "8000"]
+    command: [sgl-omni, serve, --model-path, checkpoints/Qwen3-ASR-1.7B, --model-name, Qwen/Qwen3-ASR-1.7B, --audio_chunking.max_concurrent_long_audio_requests, "16", --port, "8000"]
   fun_asr_nano:
     model: FunAudioLLM/Fun-ASR-Nano-2512-hf
     params: {response_format: json}
@@ -126,7 +136,7 @@ models:
 # source tar once published). Align and rich ASR independently consume stage2 text.
 # Set stage2 `phoneme: true` (or a mapping with options) to emit global IPA phonemes.
 stages:
-  - {name: stage1, service: preprocess, model: demucs_rms}
-  - {name: stage2, service: omni, model: qwen3_asr, phoneme: false}
-  - {name: stage3, service: aligner, model: qwen3_align, input: stage2}
+  - {name: stage1, service: preprocess, model: demucs_fish_atd}
+  - {name: stage2, service: omni, model: qwen3_asr, phoneme: false, max_audio_s: 3600}
+  - {name: stage3, service: aligner, model: qwen3_align, input: stage2, max_audio_s: 300}
   - {name: stage4, service: rich_asr, model: qwen3_omni_rich, input: stage2}

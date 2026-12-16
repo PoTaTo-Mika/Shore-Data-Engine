@@ -36,11 +36,14 @@ class Slicer:
         min_interval: int = 300,
         hop_size: int = 20,
         max_sil_kept: int = 5000,
+        max_length: int | None = None,
     ) -> None:
         if not min_length >= min_interval >= hop_size:
             raise ValueError("Require min_length >= min_interval >= hop_size")
         if not max_sil_kept >= hop_size:
             raise ValueError("Require max_sil_kept >= hop_size")
+        if max_length is not None and max_length < min_length:
+            raise ValueError("Require max_length >= min_length")
         interval_samples = sr * min_interval / 1000
         self.threshold = 10 ** (threshold / 20.0)
         self.hop_size = round(sr * hop_size / 1000)
@@ -48,10 +51,17 @@ class Slicer:
         self.min_length = round(sr * min_length / 1000 / self.hop_size)
         self.min_interval = round(interval_samples / self.hop_size)
         self.max_sil_kept = round(sr * max_sil_kept / 1000 / self.hop_size)
+        self.max_length: int | None = (
+            round(sr * max_length / 1000 / self.hop_size)
+            if max_length is not None
+            else None
+        )
 
     def slice(self, waveform: np.ndarray) -> list[tuple[int, int]]:
         """Return (start, end) sample ranges of the kept clips."""
         total_samples = waveform.shape[0]
+        if total_samples == 0:
+            return []
         if (total_samples + self.hop_size - 1) // self.hop_size <= self.min_length:
             return [(0, total_samples)]
         rms_list = get_rms(waveform, self.win_size, self.hop_size)
@@ -133,16 +143,37 @@ class Slicer:
             )
             sil_tags.append((pos, total_frames + 1))
         if not sil_tags:
-            return [(0, total_samples)]
+            frames = [(0, total_frames)]
+        else:
+            frames = []
+            if sil_tags[0][0] > 0:
+                frames.append((0, sil_tags[0][0]))
+            frames.extend(
+                (sil_tags[i][1], sil_tags[i + 1][0]) for i in range(len(sil_tags) - 1)
+            )
+            if sil_tags[-1][1] < total_frames:
+                frames.append((sil_tags[-1][1], total_frames))
 
-        frames = []
-        if sil_tags[0][0] > 0:
-            frames.append((0, sil_tags[0][0]))
-        frames.extend(
-            (sil_tags[i][1], sil_tags[i + 1][0]) for i in range(len(sil_tags) - 1)
-        )
-        if sil_tags[-1][1] < total_frames:
-            frames.append((sil_tags[-1][1], total_frames))
+        if self.max_length is not None:
+            capped: list[tuple[int, int]] = []
+            for begin, end in frames:
+                cursor = begin
+                while end - cursor > self.max_length:
+                    search_lo = cursor + self.min_length
+                    search_hi = min(end - 1, cursor + self.max_length)
+                    if search_hi >= search_lo:
+                        split_at = (
+                            int(rms_list[search_lo : search_hi + 1].argmin())
+                            + search_lo
+                        )
+                    else:
+                        split_at = cursor + self.max_length
+                    capped.append((cursor, split_at))
+                    cursor = split_at
+                if cursor < end:
+                    capped.append((cursor, end))
+            frames = capped
+
         return [
             (begin * self.hop_size, min(total_samples, end * self.hop_size))
             for begin, end in frames
@@ -151,6 +182,7 @@ class Slicer:
 
 def build_operator(params: dict[str, object]) -> Operator:
     """Split each member at RMS silences, one opus member per clip."""
+    raw_max_length = params.get("max_length")
     slicer = Slicer(
         sr=SAMPLE_RATE,
         threshold=cast(float, params.get("threshold", DEFAULT_THRESHOLD_DB)),
@@ -158,6 +190,9 @@ def build_operator(params: dict[str, object]) -> Operator:
         min_interval=cast(int, params.get("min_interval", DEFAULT_MIN_INTERVAL_MS)),
         hop_size=cast(int, params.get("hop_size", DEFAULT_HOP_SIZE_MS)),
         max_sil_kept=cast(int, params.get("max_sil_kept", DEFAULT_MAX_SIL_KEPT_MS)),
+        max_length=int(cast(str | int, raw_max_length))
+        if raw_max_length is not None
+        else None,
     )
 
     def slice_audio(record: AudioRecord) -> list[AudioRecord]:

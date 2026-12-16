@@ -29,6 +29,7 @@ OPERATORS: dict[str, str] = {
     "rms_vad": "data_process.vad.rms",
     "silero_vad": "data_process.vad.silero",
     "ten_vad": "data_process.vad.ten",
+    "fish_atd": "data_process.vad.fish_atd",
 }
 
 

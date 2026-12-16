@@ -14,6 +14,7 @@ from typing import TextIO, cast
 import yaml
 
 from data_process.asr.phoneme import build_phonemizer, parse_phoneme_config
+from data_process.codec import audio_duration_ms
 from data_process.data_reader import (
     Operator,
     iter_audio,
@@ -136,6 +137,12 @@ def load_config(path: Path) -> Config:
             and int(cast(str | int, stage["gpus_per_replica"])) < 1
         ):
             raise ValueError(f"Stage {stage['name']}: gpus_per_replica must be >= 1")
+        if (
+            "max_audio_s" in stage
+            and stage["max_audio_s"] is not None
+            and float(cast(str | float | int, stage["max_audio_s"])) <= 0
+        ):
+            raise ValueError(f"Stage {stage['name']}: max_audio_s must be > 0")
         model = models[cast(str, stage["model"])]
         if is_rewrite(model) and stage["name"] == RAW_DIR_NAME:
             raise ValueError(f"Rewrite stage cannot be named {RAW_DIR_NAME!r}")
@@ -417,6 +424,12 @@ def run_pipeline(
 
                 endpoint = endpoint_of(model)
                 model_id = cast(str, model["model"])
+                raw_max_audio_s = stage.get("max_audio_s")
+                max_audio_ms = (
+                    round(float(cast(str | float | int, raw_max_audio_s)) * 1000)
+                    if raw_max_audio_s is not None
+                    else None
+                )
                 raw_params = model.get("params")
                 model_language = (
                     cast(str | None, raw_params.get("language"))
@@ -451,6 +464,22 @@ def run_pipeline(
                                 continue
                             if limit and annotated >= limit:
                                 break
+                            if max_audio_ms is not None:
+                                duration_ms = audio_duration_ms(record)
+                                if duration_ms > max_audio_ms:
+                                    logger.warning(
+                                        "Stage %s: skipping %s in %s (%.1fs > %.1fs)",
+                                        name,
+                                        record.audio_id,
+                                        tar_path.name,
+                                        duration_ms / 1000.0,
+                                        max_audio_ms / 1000.0,
+                                    )
+                                    append_record(
+                                        handle, {"name": record.audio_id, name: None}
+                                    )
+                                    row[name] = None
+                                    continue
                             if service is None:
                                 stage_phonemizer = (
                                     build_phonemizer(

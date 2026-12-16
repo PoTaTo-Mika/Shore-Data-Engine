@@ -1,12 +1,14 @@
 """Qwen3-ForcedAligner word timestamps on the sglang-omni Transformers runtime."""
 
 import json
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
@@ -21,6 +23,8 @@ from transformers import (
 
 from data_process.codec import decode_audio
 from data_process.data_reader import AudioRecord
+
+logger = logging.getLogger(__name__)
 
 MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B"
 SAMPLE_RATE = 16000
@@ -140,6 +144,9 @@ def build_aligner(params: dict[str, object]) -> Aligner:
     )
     timestamp_token_id = int(config.timestamp_token_id)
     timestamp_segment_time = float(config.timestamp_segment_time)
+    max_align_samples = int(
+        config.num_labels * timestamp_segment_time / MS_PER_SECOND * SAMPLE_RATE
+    )
     frame_multiple = 2 * int(config.audio_config.n_window)
     # One model serves all stage workers; only inference holds the lock.
     lock = threading.Lock()
@@ -157,7 +164,23 @@ def build_aligner(params: dict[str, object]) -> Aligner:
         if not active:
             return results
 
-        waveforms = [decode_audio(records[i], SAMPLE_RATE, 1)[:, 0] for i in active]
+        kept_indices: list[int] = []
+        waveforms: list[np.ndarray] = []
+        for index in active:
+            wav = decode_audio(records[index], SAMPLE_RATE, 1)[:, 0]
+            if len(wav) == 0 or len(wav) > max_align_samples:
+                logger.warning(
+                    "Skipping alignment for %s: %.1fs outside (0, %.1fs]",
+                    records[index].audio_id,
+                    len(wav) / SAMPLE_RATE,
+                    max_align_samples / SAMPLE_RATE,
+                )
+                continue
+            kept_indices.append(index)
+            waveforms.append(wav)
+        if not kept_indices:
+            return results
+        active = kept_indices
         word_lists = [encoded[i][0] for i in active]
         prompts = [encoded[i][1] for i in active]
         inputs = processor(
