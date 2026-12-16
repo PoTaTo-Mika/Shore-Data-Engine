@@ -279,19 +279,20 @@ class StubAtdEngine:
         EV_TURN_END,
     )
 
-    def __init__(self, script: list[str]) -> None:
+    def __init__(self, script: list[str], reset_at: int | None = None) -> None:
         self.script = script
+        self.reset_at = reset_at
         self.warmed = False
         self.resets = 0
         self.step_lengths: list[int] = []
         self.cursor = 0
+        self.total_steps = 0
 
     def warmup(self, n_chunks: int = 3) -> None:
         self.warmed = True
 
     def reset(self) -> None:
         self.resets += 1
-        self.cursor = 0
 
     def step(self, pcm_new: np.ndarray, playing: bool = False) -> SimpleNamespace:
         self.step_lengths.append(len(pcm_new))
@@ -300,9 +301,11 @@ class StubAtdEngine:
             if self.cursor < len(self.script)
             else BG_SILENT
         )
+        reset_due = "quiet" if self.reset_at == self.total_steps else None
         self.cursor += 1
+        self.total_steps += 1
         probs = tuple(1.0 if name == tok else 0.0 for name in self.turn_names)
-        return SimpleNamespace(decoded_token=tok, probs=probs)
+        return SimpleNamespace(decoded_token=tok, probs=probs, reset_due=reset_due)
 
 
 class FishAtdTests(unittest.TestCase):
@@ -382,7 +385,7 @@ class FishAtdTests(unittest.TestCase):
             + [EV_EAGER, EV_TURN_END]
             + [BG_SILENT] * 10
         )
-        stub = StubAtdEngine(script)
+        stub = StubAtdEngine(script, reset_at=4)
         with (
             patch("data_process.vad.fish_atd.torch.cuda.is_available", return_value=False),
             patch("data_process.vad.fish_atd.resolve_model_dir", return_value=SimpleNamespace()),
@@ -411,9 +414,13 @@ class FishAtdTests(unittest.TestCase):
             tar_name="t.tar", audio_id="clip.wav", data=b"", pcm=stereo, pcm_rate=SAMPLE_RATE
         )
         outputs = op(rec)
-        self.assertEqual(stub.resets, 1)
+        # Initial reset + mid-stream reset triggered at chunk 4.
+        self.assertEqual(stub.resets, 2)
         self.assertEqual(stub.step_lengths[0], CHUNK_SAMPLES + CHUNK_OVERHANG_SAMPLES)
-        self.assertTrue(all(n == CHUNK_SAMPLES for n in stub.step_lengths[1:]))
+        self.assertEqual(stub.step_lengths[5], CHUNK_SAMPLES + CHUNK_OVERHANG_SAMPLES)
+        self.assertTrue(
+            all(n == CHUNK_SAMPLES for i, n in enumerate(stub.step_lengths) if i not in (0, 5))
+        )
         self.assertEqual([r.audio_id for r in outputs], ["clip_000.opus"])
         self.assertEqual(outputs[0].data[:4], b"OggS")
         # Short audio under min_s returns no segments without stepping the engine.

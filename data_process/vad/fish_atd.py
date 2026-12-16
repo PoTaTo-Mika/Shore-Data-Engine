@@ -52,6 +52,7 @@ VOICE_TOKENS = frozenset({BG_SPEAK, EV_TAKEN, EV_RESUMED, EV_BACKCHANNEL})
 class AtdChunkResult(Protocol):
     decoded_token: str
     probs: tuple[float, ...]
+    reset_due: object | None
 
 
 class AtdEngine(Protocol):
@@ -334,6 +335,10 @@ def build_operator(params: dict[str, object]) -> Operator:
                 boundary_scores.append(
                     sum(res.probs[idx] * weight for idx, weight in score_weights)
                 )
+                # Reset streaming mel buffer on context resets to keep multi-hour audio O(N).
+                if getattr(res, "reset_due", None) is not None and k + 1 < n_chunks:
+                    engine.reset()
+                    fed = (k + 1) * CHUNK_SAMPLES
 
         spans = extract_atd_spans(
             decoded_tokens,
