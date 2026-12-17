@@ -32,6 +32,7 @@ from data_process.vad.fish_atd import (
     EV_TAKEN,
     EV_TURN_END,
     extract_atd_spans,
+    iter_prefill_windows,
     plan_atd_segments,
     split_long_span,
 )
@@ -267,48 +268,19 @@ class DemucsTests(unittest.TestCase):
         self.assertTrue(any(bs == 2 for bs in sub_a.seen_batches))
 
 
-class StubAtdEngine:
-    turn_names = (
-        BG_SILENT,
-        BG_SPEAK,
-        BG_THIRD_PARTY,
-        EV_TAKEN,
-        "<|user_backchannel|>",
-        EV_EAGER,
-        EV_RESUMED,
-        EV_TURN_END,
-    )
-
-    def __init__(self, script: list[str], reset_at: int | None = None) -> None:
-        self.script = script
-        self.reset_at = reset_at
-        self.warmed = False
-        self.resets = 0
-        self.step_lengths: list[int] = []
-        self.cursor = 0
-        self.total_steps = 0
-
-    def warmup(self, n_chunks: int = 3) -> None:
-        self.warmed = True
-
-    def reset(self) -> None:
-        self.resets += 1
-
-    def step(self, pcm_new: np.ndarray, playing: bool = False) -> SimpleNamespace:
-        self.step_lengths.append(len(pcm_new))
-        tok = (
-            self.script[self.cursor]
-            if self.cursor < len(self.script)
-            else BG_SILENT
-        )
-        reset_due = "quiet" if self.reset_at == self.total_steps else None
-        self.cursor += 1
-        self.total_steps += 1
-        probs = tuple(1.0 if name == tok else 0.0 for name in self.turn_names)
-        return SimpleNamespace(decoded_token=tok, probs=probs, reset_due=reset_due)
-
-
 class FishAtdTests(unittest.TestCase):
+    def test_iter_prefill_windows_covers_long_audio_with_overlap(self) -> None:
+        self.assertEqual(iter_prefill_windows(0, 900, 16), [])
+        self.assertEqual(iter_prefill_windows(100, 900, 16), [(0, 100, 0)])
+        windows = iter_prefill_windows(1000, 900, 16)
+        self.assertEqual(windows, [(0, 900, 0), (884, 1000, 900)])
+        kept = [
+            chunk
+            for _, end, keep_from in windows
+            for chunk in range(keep_from, end)
+        ]
+        self.assertEqual(kept, list(range(1000)))
+
     def test_extract_spans_preserves_onset_splits_eager_and_handles_timeout(
         self,
     ) -> None:
@@ -378,26 +350,36 @@ class FishAtdTests(unittest.TestCase):
         self.assertEqual(len(tight), 2)
         self.assertLessEqual(tight[0][1], tight[1][0] + 1e-6)
 
-    def test_build_operator_streams_chunks_and_validates_params(self) -> None:
+    def test_build_operator_predicts_and_validates_params(self) -> None:
         script = (
             [BG_SILENT]
             + [BG_SPEAK] * 6
             + [EV_EAGER, EV_TURN_END]
             + [BG_SILENT] * 10
         )
-        stub = StubAtdEngine(script, reset_at=4)
+        calls: list[tuple[int, int]] = []
+
+        def fake_predict(padded: np.ndarray, n_chunks: int) -> tuple[list[str], list[float]]:
+            calls.append((len(padded), n_chunks))
+            tokens = [
+                script[i] if i < len(script) else BG_SILENT for i in range(n_chunks)
+            ]
+            scores = [1.0 if tok in (EV_EAGER, EV_TURN_END) else 0.1 for tok in tokens]
+            return tokens, scores
+
         with (
             patch("data_process.vad.fish_atd.torch.cuda.is_available", return_value=False),
             patch("data_process.vad.fish_atd.resolve_model_dir", return_value=SimpleNamespace()),
-            patch(
-                "data_process.vad.fish_atd.load_streaming_engine_class",
-                return_value=lambda *args, **kwargs: stub,
-            ),
+            patch("data_process.vad.fish_atd.build_predictor", return_value=fake_predict),
         ):
             with self.assertRaises(ValueError):
                 build_fish_atd({"target_s": 20.0, "max_s": 10.0})
             with self.assertRaises(ValueError):
                 build_fish_atd({"max_silence_chunks": 0})
+            with self.assertRaises(ValueError):
+                build_fish_atd({"window_chunks": 16, "overlap_chunks": 16})
+            with self.assertRaises(ValueError):
+                build_fish_atd({"encoder_batch": 0})
             op = build_fish_atd(
                 {
                     "model_path": "unused",
@@ -408,27 +390,23 @@ class FishAtdTests(unittest.TestCase):
                 }
             )
 
-        self.assertTrue(stub.warmed)
         stereo = np.stack([tone(3.0), tone(3.0)], axis=1)
         rec = AudioRecord(
             tar_name="t.tar", audio_id="clip.wav", data=b"", pcm=stereo, pcm_rate=SAMPLE_RATE
         )
         outputs = op(rec)
-        # Initial reset + mid-stream reset triggered at chunk 4.
-        self.assertEqual(stub.resets, 2)
-        self.assertEqual(stub.step_lengths[0], CHUNK_SAMPLES + CHUNK_OVERHANG_SAMPLES)
-        self.assertEqual(stub.step_lengths[5], CHUNK_SAMPLES + CHUNK_OVERHANG_SAMPLES)
-        self.assertTrue(
-            all(n == CHUNK_SAMPLES for i, n in enumerate(stub.step_lengths) if i not in (0, 5))
-        )
+        self.assertEqual(len(calls), 1)
+        padded_len, n_chunks = calls[0]
+        self.assertGreaterEqual(padded_len, n_chunks * CHUNK_SAMPLES + CHUNK_OVERHANG_SAMPLES)
         self.assertEqual([r.audio_id for r in outputs], ["clip_000.opus"])
         self.assertEqual(outputs[0].data[:4], b"OggS")
-        # Short audio under min_s returns no segments without stepping the engine.
+        # Short audio under min_s returns no segments without invoking the predictor.
         short = np.stack([tone(0.2), tone(0.2)], axis=1)
         self.assertEqual(
             op(AudioRecord(tar_name="t.tar", audio_id="s.wav", data=b"", pcm=short, pcm_rate=SAMPLE_RATE)),
             [],
         )
+        self.assertEqual(len(calls), 1)
 
 
 class AlignerGuardTests(unittest.TestCase):
